@@ -330,9 +330,23 @@ export function startHttpMcpGateway(opts: {
       return;
     }
 
-    if (req.method !== "POST" || (pathname !== "/mcp" && pathname !== "/")) {
+    const isMcpRoute = pathname === "/mcp" || pathname === "/";
+    if (!isMcpRoute) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Not found (use POST /mcp)" }));
+      return;
+    }
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { Allow: "POST, DELETE, OPTIONS" });
+      res.end();
+      return;
+    }
+
+    // MCP Streamable HTTP spec §2.2: return 405 Method Not Allowed when server does not expose a standalone GET SSE stream
+    if (req.method === "GET") {
+      res.writeHead(405, { Allow: "POST, DELETE, OPTIONS", "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Method Not Allowed: stateless Streamable HTTP endpoint accepts POST /mcp" }));
       return;
     }
 
@@ -340,6 +354,19 @@ export function startHttpMcpGateway(opts: {
     if (!identity) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Unauthorized: invalid or missing Bearer token" }));
+      return;
+    }
+
+    // MCP Streamable HTTP spec §2.5: clean session termination handshake for OpenAI Codex / ChatGPT Connectors
+    if (req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST, DELETE, OPTIONS", "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Method Not Allowed (use POST /mcp)" }));
       return;
     }
 

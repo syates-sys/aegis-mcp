@@ -16,7 +16,7 @@
 ![AegisMCP 零信任安全控制台预览](./assets/console-preview.svg)
 
 ```text
-  AI 编程 / 运维 Agent（Claude Code · Cursor · Antigravity · 自研 Agent）
+  AI 编程 / 运维 Agent（OpenAI Codex · Claude Code · Cursor · Cline · Antigravity）
           │  MCP JSON-RPC（stdio / Streamable HTTP + Bearer RBAC）
           ▼
  ┌───────────────────────────────────────────────────────────────────┐
@@ -67,7 +67,7 @@
 # 1. 零配置 10 秒实机红蓝攻防演练：自动拉起纯暗黑安全控制台，现场拦截 8 种真实攻击
 npx -y @syates-sys/aegis-mcp demo
 
-# 2. 一键自动扫描并接管本机 Cursor / Claude Desktop / Claude Code / Cline 配置（0600 原子备份，unprotect 一键无损还原）
+# 2. 一键自动扫描并接管本机 OpenAI Codex (~/.codex/config.toml)、Cursor、Claude、Cline 配置（0600 原子备份，保留全部注释）
 npx -y @syates-sys/aegis-mcp protect --dry-run
 npx -y @syates-sys/aegis-mcp protect
 
@@ -76,9 +76,22 @@ npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
 npx -y @syates-sys/aegis-mcp doctor
 ```
 
-### 1. 一行配置包裹任意 MCP 服务（Claude Code / Cursor / Antigravity）
+### 1. 一行配置包裹任意 MCP 服务（OpenAI Codex / Claude Code / Cursor / Cline）
 
-无需修改原有数据库 MCP 服务端代码，直接在其外层套入 `npx -y @syates-sys/aegis-mcp proxy`：
+**OpenAI Codex CLI（`codex mcp add` 或 `~/.codex/config.toml`）：**
+
+```bash
+codex mcp add postgres-prod-protected -- npx -y @syates-sys/aegis-mcp proxy --default-env prod --downstream-framing auto -- npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost:5432/mydb
+```
+
+```toml
+# ~/.codex/config.toml（跑一行 `npx -y @syates-sys/aegis-mcp protect` 也可自动无损接管并保留原文件所有注释）
+[mcp_servers.postgres-prod-protected]
+command = "npx"
+args = ["-y", "@syates-sys/aegis-mcp", "proxy", "--default-env", "prod", "--downstream-framing", "auto", "--", "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://readonly@localhost:5432/mydb"]
+```
+
+**Cursor / Claude Code / Claude Desktop / Cline / Antigravity（`mcp.json`）：**
 
 ```json
 {

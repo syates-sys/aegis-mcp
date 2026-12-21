@@ -211,7 +211,7 @@ async function main(): Promise<void> {
 
     if (targets.length === 0) {
       console.log(
-        "No local Claude Desktop, Cursor, Claude Code, Windsurf, or Cline MCP config files found. Pass --config <path/to/mcp.json> or run `aegis init`.",
+        "No local OpenAI Codex (~/.codex/config.toml), Cursor, Claude Desktop, Claude Code, Windsurf, or Cline MCP config files found. Pass --config <path/to/config.toml|mcp.json> or run `aegis init`.",
       );
       return;
     }
@@ -285,16 +285,33 @@ async function main(): Promise<void> {
       ...presetInfo.cmd,
     ];
 
+    const serverKey = `${preset}-${envTarget}-protected`;
+    const entrySpec = useLocalBin
+      ? { command: process.execPath, args: [CLI_ABS_PATH, ...sharedTailArgs] }
+      : { command: "npx", args: ["-y", "@syates-sys/aegis-mcp", ...sharedTailArgs] };
+
     const mcpConfig = {
       mcpServers: {
-        [`${preset}-${envTarget}-protected`]: useLocalBin
-          ? { command: process.execPath, args: [CLI_ABS_PATH, ...sharedTailArgs] }
-          : { command: "npx", args: ["-y", "@syates-sys/aegis-mcp", ...sharedTailArgs] },
+        [serverKey]: entrySpec,
       },
     };
 
+    const tomlEsc = (s: string) => JSON.stringify(s);
+    const codexToml = [
+      `[mcp_servers.${serverKey}]`,
+      `command = ${tomlEsc(entrySpec.command)}`,
+      `args = [${entrySpec.args.map(tomlEsc).join(", ")}]`,
+    ].join("\n");
+
+    const codexCliCmd = `codex mcp add ${serverKey} -- ${[entrySpec.command, ...entrySpec.args]
+      .map((t) => (/[\s"'&|;$]/.test(t) ? JSON.stringify(t) : t))
+      .join(" ")}`;
+
     console.log(`Created starter policy: ${outFile}\n`);
-    console.log("Paste this ready-to-use snippet into Cursor (.cursor/mcp.json), Claude Desktop, Claude Code, or Antigravity:\n");
+    console.log("Option A — OpenAI Codex CLI (1-line command or ~/.codex/config.toml):\n");
+    console.log(`  ${codexCliCmd}\n`);
+    console.log(`${codexToml}\n`);
+    console.log("Option B — Cursor (.cursor/mcp.json), Claude Code, Claude Desktop, Cline, or Antigravity:\n");
     console.log(JSON.stringify(mcpConfig, null, 2));
     return;
   }

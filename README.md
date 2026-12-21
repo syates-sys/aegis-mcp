@@ -16,7 +16,7 @@
 ![AegisMCP Zero-Trust Security Console](./assets/console-preview.svg)
 
 ```text
-  AI Coding / Ops Agent (Claude Code · Cursor · Antigravity · Custom)
+  AI Coding / Ops Agent (OpenAI Codex · Claude Code · Cursor · Cline · Antigravity)
           │  MCP JSON-RPC (stdio / Streamable HTTP + Bearer RBAC)
           ▼
  ┌───────────────────────────────────────────────────────────────────┐
@@ -67,7 +67,7 @@ Ships with **prebuilt native Rust policy kernels** for **macOS (Apple Silicon & 
 # 1. Zero-setup live cyber-range: watch the dark-mode console block 8 real red-team attacks in 10s
 npx -y @syates-sys/aegis-mcp demo
 
-# 2. Auto-discover & wrap local Cursor / Claude Desktop / Claude Code / Cline MCP configs (0600 atomic backup)
+# 2. Auto-discover & wrap local OpenAI Codex (~/.codex/config.toml), Cursor, Claude, & Cline configs (0600 atomic backup)
 npx -y @syates-sys/aegis-mcp protect --dry-run
 npx -y @syates-sys/aegis-mcp protect
 
@@ -76,7 +76,22 @@ npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
 npx -y @syates-sys/aegis-mcp doctor
 ```
 
-### 1. Wrap Any MCP Server in One Line (Claude Code / Cursor / Antigravity)
+### 1. Wrap Any MCP Server in One Line (OpenAI Codex / Claude Code / Cursor / Cline)
+
+**OpenAI Codex CLI (`codex mcp add` or `~/.codex/config.toml`):**
+
+```bash
+codex mcp add postgres-prod-protected -- npx -y @syates-sys/aegis-mcp proxy --default-env prod --downstream-framing auto -- npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost:5432/mydb
+```
+
+```toml
+# ~/.codex/config.toml (also auto-protected by `npx -y @syates-sys/aegis-mcp protect`)
+[mcp_servers.postgres-prod-protected]
+command = "npx"
+args = ["-y", "@syates-sys/aegis-mcp", "proxy", "--default-env", "prod", "--downstream-framing", "auto", "--", "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://readonly@localhost:5432/mydb"]
+```
+
+**Cursor / Claude Code / Claude Desktop / Cline / Antigravity (`mcp.json`):**
 
 ```json
 {

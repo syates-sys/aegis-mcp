@@ -1726,7 +1726,7 @@ test("v0.5.2 Deep Audit: Kleene parenthesized WHERE analyzer, ORM parens, Mongo 
     p.on("close", (code) => resolve({ code, out: out.trim() }));
   });
   assert.equal(verOut.code, 0);
-  assert.equal(verOut.out, "0.6.0");
+  assert.equal(verOut.out, "0.6.1");
 });
 
 test("v0.6.0 Red-Team Parity: fs secrets/NTFS-ADS/symlinks, shell quote-deobfuscation/subshell/SSRF, and SQLite ATTACH", async () => {
@@ -2018,6 +2018,126 @@ test("v0.6.0 aegis protect/unprotect (0600 atomic backup, symlink guard, lossles
     assert.match(demoRun.out, /SQL_APPROVAL_REQUIRED/);
     const demoLedger = new AuditLedger(path.join(demoDir, "audit.jsonl"));
     assert.deepEqual(demoLedger.verifyIntegrity(), { ok: true, count: 8 });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.6.1 OpenAI Codex config.toml comment-preserving protect/unprotect (0600, multi-line args, Windows paths, subtables) & Streamable HTTP 405/204", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-codex-"));
+  try {
+    const codexDir = path.join(tmpDir, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    const tomlPath = path.join(codexDir, "config.toml");
+
+    const originalToml = [
+      '# Top-level OpenAI Codex user config (must be preserved verbatim!)',
+      'model = "gpt-5-codex"',
+      'approval_policy = "on-request"',
+      "",
+      '[projects."/Users/sean/app"]',
+      'trust_level = "trusted"',
+      "",
+      "# Multi-line args + password with # character inside quotes",
+      '[mcp_servers."prod-postgres"]',
+      'args = [',
+      '  "-y", # inline array comment',
+      '  "@modelcontextprotocol/server-postgres",',
+      '  "postgresql://readonly:p#ss@127.0.0.1:5432/prod",',
+      ']',
+      'command = "npx"',
+      "startup_timeout_sec = 20",
+      "",
+      '[mcp_servers."prod-postgres".env]',
+      'PGSSLMODE = "require"',
+      'command = "ENV_VAR_NAMED_COMMAND_MUST_NOT_BE_TOUCHED"',
+      "",
+      "# Windows literal single-quoted command without args array",
+      "[mcp_servers.win_fs]",
+      "command = 'C:\\Program Files\\nodejs\\npx.cmd'",
+      "args = ['-y', '@modelcontextprotocol/server-filesystem', 'C:\\workspace']",
+      "",
+      "[mcp_servers.remote_openai_docs]",
+      'url = "https://developers.openai.com/mcp"',
+      "",
+    ].join("\n");
+
+    fs.writeFileSync(tomlPath, originalToml, "utf8");
+
+    // 1. Protect wraps stdio Codex servers, skips remote URL server, preserves comments & subtables, enforces 0600
+    const p1 = protectSingleConfigFile(tomlPath, { defaultEnv: "prod", strictTools: true });
+    assert.equal(p1.modified, true);
+    assert.equal(p1.changes.filter((c) => c.action === "wrapped").length, 2);
+    assert.equal(p1.changes.find((c) => c.serverName === "prod-postgres")?.protocol, "sql");
+    assert.equal(p1.changes.find((c) => c.serverName === "win_fs")?.protocol, "fs");
+    assert.equal(p1.changes.find((c) => c.serverName === "remote_openai_docs")?.action, "skipped");
+
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(tomlPath).mode & 0o777, 0o600, "Codex config.toml must enforce 0600");
+      assert.equal(fs.statSync(`${tomlPath}.aegis-backup.toml`).mode & 0o777, 0o600, "Codex backup.toml must enforce 0600");
+    }
+
+    const wrappedToml = fs.readFileSync(tomlPath, "utf8");
+    assert.match(wrappedToml, /# Top-level OpenAI Codex user config/);
+    assert.match(wrappedToml, /model = "gpt-5-codex"/);
+    assert.match(wrappedToml, /startup_timeout_sec = 20/);
+    assert.match(wrappedToml, /command = "ENV_VAR_NAMED_COMMAND_MUST_NOT_BE_TOUCHED"/);
+    assert.match(wrappedToml, /"@syates-sys\/aegis-mcp", "proxy"/);
+    assert.match(wrappedToml, /C:\\\\Program Files\\\\nodejs\\\\npx\.cmd/);
+
+    // 2. Idempotency: second protect run makes 0 changes
+    const p2 = protectSingleConfigFile(tomlPath, { defaultEnv: "prod" });
+    assert.equal(p2.modified, false);
+
+    // 3. Append a new server to config.toml AFTER protect -> unprotect restores original commands/args while keeping new server & comments!
+    fs.appendFileSync(tomlPath, '\n[mcp_servers.added_after]\ncommand = "uvx"\nargs = ["mcp-git"]\n', "utf8");
+    const u1 = unprotectSingleConfigFile(tomlPath);
+    assert.equal(u1.modified, true);
+    assert.equal(u1.changes.filter((c) => c.action === "unwrapped").length, 2);
+
+    const unwrappedToml = fs.readFileSync(tomlPath, "utf8");
+    assert.match(unwrappedToml, /model = "gpt-5-codex"/);
+    assert.match(unwrappedToml, /postgresql:\/\/readonly:p#ss@127\.0\.0\.1:5432\/prod/);
+    assert.match(unwrappedToml, /command = "C:\\\\Program Files\\\\nodejs\\\\npx\.cmd"/);
+    assert.match(unwrappedToml, /\[mcp_servers\.added_after\]/);
+    assert.doesNotMatch(unwrappedToml, /@syates-sys\/aegis-mcp/);
+
+    // 4. Symlink clobber protection on .toml
+    const symToml = path.join(tmpDir, "sym-config.toml");
+    fs.symlinkSync(tomlPath, symToml);
+    assert.throws(() => protectSingleConfigFile(symToml), /symbolic link/);
+
+    // 5. Streamable HTTP Gateway spec compliance for OpenAI Codex / ChatGPT Connectors (`GET /mcp` -> 405, `DELETE /mcp` -> 204)
+    const mockDs = path.join(tmpDir, "ds.mjs");
+    fs.writeFileSync(mockDs, "process.stdin.on('data', () => {});\n", "utf8");
+    const gw = await startHttpMcpGateway({
+      downstreamCmd: process.execPath,
+      downstreamArgs: [mockDs],
+      host: "127.0.0.1",
+      port: 0,
+      auditPath: path.join(tmpDir, "audit.jsonl"),
+      approvalsPath: path.join(tmpDir, "approvals.json"),
+      clients: [{ actor: "codex-cli", token: "tok_codex_1" }],
+    });
+    try {
+      const sseProbe = await fetch(`http://127.0.0.1:${gw.port}/mcp`, {
+        method: "GET",
+        headers: { Accept: "text/event-stream", Authorization: "Bearer tok_codex_1" },
+      });
+      assert.equal(sseProbe.status, 405);
+      assert.match(sseProbe.headers.get("allow") || "", /POST/);
+
+      const delUnauth = await fetch(`http://127.0.0.1:${gw.port}/mcp`, { method: "DELETE" });
+      assert.equal(delUnauth.status, 401);
+
+      const delOk = await fetch(`http://127.0.0.1:${gw.port}/mcp`, {
+        method: "DELETE",
+        headers: { Authorization: "Bearer tok_codex_1" },
+      });
+      assert.equal(delOk.status, 204);
+    } finally {
+      await gw.close();
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

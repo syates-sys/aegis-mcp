@@ -1,6 +1,18 @@
-# AegisMCP — One-Step Installation Guide for Cline & AI Coding Agents
+# AegisMCP — One-Step Installation Guide for OpenAI Codex, Cline, Claude Code & Cursor
 
 AegisMCP ships prebuilt zero-dependency native Rust policy kernels for **macOS (Apple Silicon & Intel)**, **Linux x64**, and **Windows x64** via npm (`@syates-sys/aegis-mcp`). No `git clone`, no API keys, and no local Rust toolchain are required.
+
+## Quick Auto-Protect (OpenAI Codex `~/.codex/config.toml`, Cursor, Claude, Cline)
+
+```bash
+npx -y @syates-sys/aegis-mcp protect
+```
+
+Or add directly in **OpenAI Codex CLI**:
+
+```bash
+codex mcp add aegis-mcp -- npx -y @syates-sys/aegis-mcp mcp
+```
 
 ## Option A: Standalone MCP Firewall Tools (`firewall_evaluate`, `firewall_redact`, `firewall_audit_tail`, `firewall_approvals_list`)
 
