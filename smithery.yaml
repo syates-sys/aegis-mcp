@@ -1,0 +1,21 @@
+# Smithery.ai MCP configuration for AegisMCP
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      policyPath:
+        type: string
+        title: Policy File Path (optional)
+        description: Optional path to a custom aegis.yaml policy file. Uses built-in zero-trust prod/test guardrails if omitted.
+  description: Deterministic zero-trust runtime firewall & policy evaluator for SQL (MySQL/PostgreSQL), MongoDB, and Redis AI agent operations.
+  commandFunction: |-
+    (config) => ({
+      command: 'npx',
+      args: [
+        '-y',
+        '@syates-sys/aegis-mcp',
+        'mcp',
+        ...(config && config.policyPath ? ['--policy', config.policyPath] : [])
+      ]
+    })
