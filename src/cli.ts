@@ -21,12 +21,13 @@ function usage(): string {
     "  aegis approvals [--limit 20] [--approvals path]",
     "  aegis approve <ticketId> [--by <name>] [--approvals path]",
     "  aegis reject <ticketId> [--by <name>] [--approvals path]",
+    "  aegis test-webhook [--actor <name>]",
     "  aegis audit [--verify] [--limit 20] [--audit path]",
     "  aegis mcp [--policy path] [--audit path]",
   ].join("\n");
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
     console.log(usage());
@@ -174,12 +175,29 @@ function main(): void {
     return;
   }
 
-  if (sub === "mcp") {
-    startMcpStdioServer({ policyPath, auditPath, kernelBinPath });
+  if (sub === "test-webhook") {
+    const mgr = new ApprovalManager(approvalsPath);
+    const results = await mgr.sendTestNotification(typeof flags.actor === "string" ? flags.actor : "cli-self-test");
+    if (results.length === 0) {
+      console.error(
+        "No webhook configured. Set AEGIS_FEISHU_WEBHOOK / AEGIS_LARK_WEBHOOK, AEGIS_SLACK_WEBHOOK, or AEGIS_WEBHOOK_URL first.",
+      );
+      process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify({ ok: results.every((r) => r.ok), results }, null, 2));
+    if (!results.every((r) => r.ok)) {
+      process.exitCode = 1;
+    }
     return;
   }
 
-  const rt = createFirewallRuntime({ policyPath, auditPath, kernelBinPath });
+  if (sub === "mcp") {
+    startMcpStdioServer({ policyPath, auditPath, approvalsPath, kernelBinPath });
+    return;
+  }
+
+  const rt = createFirewallRuntime({ policyPath, auditPath, approvalsPath, kernelBinPath });
 
   if (sub === "eval") {
     const stmtTokens = [...positional, ...downstream];
@@ -190,7 +208,9 @@ function main(): void {
       db: typeof flags.db === "string" ? flags.db : undefined,
       actor: typeof flags.actor === "string" ? flags.actor : "cli",
       role: typeof flags.role === "string" ? flags.role : undefined,
+      approvalId: typeof flags.approval === "string" ? flags.approval : undefined,
     });
+    await rt.approvals.flushWebhooks();
     console.log(res.text);
     if (res.isError) process.exitCode = 1;
     return;
@@ -199,6 +219,7 @@ function main(): void {
   if (sub === "audit") {
     const res = rt.handleToolCall("firewall_audit_tail", {
       limit: flags.limit ? Number(flags.limit) : 20,
+      verifyOnly: Boolean(flags.verify),
     });
     console.log(res.text);
     if (res.isError) process.exitCode = 1;
@@ -209,4 +230,4 @@ function main(): void {
   process.exitCode = 1;
 }
 
-main();
+void main();

@@ -178,26 +178,26 @@ export function startMcpSecurityProxy(opts: {
     } catch {
       // ignore
     }
-    if (child.exitCode === null && !child.killed) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      const killTimer = setTimeout(() => {
-        if (child.exitCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
         }
-        process.exit(exitCode);
-      }, 1500);
-      killTimer.unref();
-    } else {
-      process.exit(exitCode);
-    }
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+          void approvals.flushWebhooks().finally(() => process.exit(exitCode));
+        }, 1500);
+        killTimer.unref();
+      } else {
+        void approvals.flushWebhooks().finally(() => process.exit(exitCode));
+      }
   };
 
   process.on("SIGINT", () => gracefulShutdown(0));
@@ -274,9 +274,11 @@ export function startMcpSecurityProxy(opts: {
 
   child.stdout.on("data", (chunk: Buffer) => childFramer.push(chunk));
   child.stdout.on("end", () => childFramer.end());
-  // Use "close" (not "exit") so all buffered child.stdout responses are flushed before exiting
+  // Use "close" (not "exit") so all buffered child.stdout responses AND outbound webhooks are flushed before exiting
   child.on("close", (code) => {
-    process.exit(code ?? 0);
+    void approvals.flushWebhooks().finally(() => {
+      process.exit(code ?? 0);
+    });
   });
 
   let inFlightAsync = 0;
@@ -508,6 +510,7 @@ export function startMcpSecurityProxy(opts: {
               },
               useContentLength,
             );
+            await approvals.flushWebhooks();
             return;
           }
 

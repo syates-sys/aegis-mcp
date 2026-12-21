@@ -420,6 +420,30 @@ export function startHttpMcpGateway(opts: {
               });
               continue;
             }
+            const deniedDecision = {
+              ...decision,
+              decision: "DENY" as const,
+              ruleId: "APPROVAL_INVALID",
+              reason: consumed.reason,
+            };
+            const invalidAudit = ledger.append({
+              actor,
+              statement: item.statement,
+              result: deniedDecision,
+              durationMs: Date.now() - t0,
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: originalId,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: `[AEGIS-DENY] (${deniedDecision.ruleId}, auditSeq=${invalidAudit.seq}) ${deniedDecision.reason}` }],
+                },
+              }),
+            );
+            return;
           } else if (opts.holdApprovals && extraction.items.length === 1) {
             const ticket = approvals.createTicket({
               actor,
@@ -510,6 +534,7 @@ export function startHttpMcpGateway(opts: {
   const close = async () => {
     for (const entry of inflight.values()) clearTimeout(entry.timer);
     inflight.clear();
+    await approvals.flushWebhooks();
     await new Promise<void>((r) => server.close(() => r()));
     try {
       child.stdin.end();

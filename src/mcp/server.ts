@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { ApprovalManager } from "../approval/manager.js";
 import { AuditLedger } from "../audit/ledger.js";
 import { evaluateWithKernel } from "../kernel/bridge.js";
 import { PolicyStore } from "../policy/loader.js";
@@ -7,7 +8,7 @@ import type { FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.3.1";
 
 const TOOLS = [
   {
@@ -23,6 +24,7 @@ const TOOLS = [
         db: { type: "string", description: "Optional database override." },
         actor: { type: "string", description: "Optional caller/agent identity for audit ledger." },
         role: { type: "string", description: "Optional RBAC role name." },
+        approvalId: { type: "string", description: "Optional single-use approval ticket ID (apv_...) to authorize a REQUIRE_APPROVAL statement." },
       },
       required: ["env", "protocol", "statement"],
     },
@@ -58,10 +60,15 @@ interface JsonRpcReq {
   params?: Record<string, unknown>;
 }
 
-export function createFirewallRuntime(opts: { policyPath?: string; auditPath?: string; kernelBinPath?: string } = {}) {
+export function createFirewallRuntime(
+  opts: { policyPath?: string; auditPath?: string; approvalsPath?: string; kernelBinPath?: string } = {},
+) {
   const policyStore = new PolicyStore(opts.policyPath);
   const auditPath = opts.auditPath || process.env.AEGIS_AUDIT_PATH || path.join(os.homedir(), ".aegis-mcp", "audit.jsonl");
+  const approvalsPath =
+    opts.approvalsPath || process.env.AEGIS_APPROVALS_PATH || path.join(os.homedir(), ".aegis-mcp", "approvals.json");
   const ledger = new AuditLedger(auditPath);
+  const approvals = new ApprovalManager(approvalsPath);
 
   const handleToolCall = (name: string, args: Record<string, unknown>) => {
     const policy = policyStore.get();
@@ -73,8 +80,62 @@ export function createFirewallRuntime(opts: { policyPath?: string; auditPath?: s
       const db = args.db ? String(args.db) : undefined;
       const actor = args.actor ? String(args.actor) : undefined;
       const role = args.role ? String(args.role) : undefined;
+      const approvalId =
+        typeof args.approvalId === "string"
+          ? args.approvalId.trim()
+          : typeof args._aegisApprovalId === "string"
+            ? args._aegisApprovalId.trim()
+            : undefined;
 
       const decision = evaluateWithKernel({ env, protocol, statement, db, actor, role }, policy, opts.kernelBinPath);
+      if (decision.decision === "REQUIRE_APPROVAL") {
+        if (approvalId) {
+          const consumed = approvals.verifyAndConsume(approvalId, {
+            env: decision.env,
+            protocol: decision.protocol,
+            statement,
+          });
+          if (consumed.ok) {
+            const approved = {
+              ...decision,
+              decision: "ALLOW" as const,
+              ruleId: "APPROVED_BY_HUMAN",
+              reason: `Approved via ticket ${consumed.ticket.id} by ${consumed.ticket.decidedBy || "admin"}`,
+            };
+            const audit = ledger.append({ actor, statement, result: approved, durationMs: Date.now() - t0 });
+            return {
+              isError: false,
+              text: JSON.stringify({ ...approved, ticketId: consumed.ticket.id, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+            };
+          }
+          const denied = {
+            ...decision,
+            decision: "DENY" as const,
+            ruleId: "APPROVAL_INVALID",
+            reason: consumed.reason,
+          };
+          const audit = ledger.append({ actor, statement, result: denied, durationMs: Date.now() - t0 });
+          return {
+            isError: true,
+            text: JSON.stringify({ ...denied, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+          };
+        }
+
+        const ticket = approvals.createTicket({
+          actor: actor || "firewall-evaluate",
+          env: decision.env,
+          protocol: decision.protocol,
+          statement,
+          ruleId: decision.ruleId,
+          reason: decision.reason,
+        });
+        const audit = ledger.append({ actor, statement, result: decision, durationMs: Date.now() - t0 });
+        return {
+          isError: false,
+          text: JSON.stringify({ ...decision, ticketId: ticket.id, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+        };
+      }
+
       const audit = ledger.append({ actor, statement, result: decision, durationMs: Date.now() - t0 });
       return {
         isError: decision.decision === "DENY",
@@ -91,8 +152,12 @@ export function createFirewallRuntime(opts: { policyPath?: string; auditPath?: s
     }
 
     if (name === "firewall_audit_tail") {
+      const verifyOnly = Boolean(args.verifyOnly);
       const limit = Number(args.limit ?? 20);
       const integrity = ledger.verifyIntegrity();
+      if (verifyOnly) {
+        return { isError: !integrity.ok, text: JSON.stringify({ integrity }, null, 2) };
+      }
       const entries = ledger.tail(Number.isFinite(limit) ? limit : 20);
       return { isError: !integrity.ok, text: JSON.stringify({ integrity, entries }, null, 2) };
     }
@@ -100,10 +165,12 @@ export function createFirewallRuntime(opts: { policyPath?: string; auditPath?: s
     throw new Error(`Unknown tool: ${name}`);
   };
 
-  return { policyStore, ledger, handleToolCall };
+  return { policyStore, ledger, approvals, handleToolCall };
 }
 
-export function startMcpStdioServer(opts: { policyPath?: string; auditPath?: string; kernelBinPath?: string } = {}): void {
+export function startMcpStdioServer(
+  opts: { policyPath?: string; auditPath?: string; approvalsPath?: string; kernelBinPath?: string } = {},
+): void {
   const runtime = createFirewallRuntime(opts);
 
   const send = (msg: unknown, useContentLength: boolean) => {
@@ -117,7 +184,7 @@ export function startMcpStdioServer(opts: { policyPath?: string; auditPath?: str
 
   process.stdout.on("error", (err: NodeJS.ErrnoException) => {
     if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
-      process.exit(0);
+      void runtime.approvals.flushWebhooks().finally(() => process.exit(0));
     }
   });
 
@@ -197,7 +264,10 @@ export function startMcpStdioServer(opts: { policyPath?: string; auditPath?: str
   });
 
   process.stdin.on("data", (chunk: Buffer) => framer.push(chunk));
-  process.stdin.on("end", () => framer.end());
+  process.stdin.on("end", () => {
+    framer.end();
+    void runtime.approvals.flushWebhooks();
+  });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

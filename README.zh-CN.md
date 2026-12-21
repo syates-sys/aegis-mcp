@@ -94,6 +94,9 @@ node dist/src/cli.js approve apv_xxxxxxxxxxxx --by sean
 # 启动本地 Hold-and-Resume 安全审批控制台
 node dist/src/cli.js dashboard --port 17890
 
+# 一键实测飞书 / Lark / Slack Webhook 告警连通性与签名配置
+node dist/src/cli.js test-webhook
+
 # 校验 SHA-256 审计账本完整性（检测是否被人为篡改）
 node dist/src/cli.js audit --verify
 ```

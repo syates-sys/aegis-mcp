@@ -1164,19 +1164,157 @@ test("ApprovalManager delivers signed Lark/Feishu interactive webhook card with 
       msg_type: string;
       timestamp: string;
       sign: string;
-      card: { header: { title: { content: string } }; elements: Array<{ content: string }> };
+      card: {
+        config: { wide_screen_mode: boolean };
+        header: { title: { content: string } };
+        elements: Array<{ tag: string; text: { tag: string; content: string } }>;
+      };
     };
     assert.equal(body.msg_type, "interactive");
+    assert.equal(body.card.config.wide_screen_mode, true);
     assert.ok(body.timestamp && body.sign, "Expected HMAC signature fields when secret is set");
     assert.match(body.card.header.title.content, /Approval Required \(TEST\)/);
-    assert.match(body.card.elements[0].content, new RegExp(ticket.id));
-    assert.ok(!body.card.elements[0].content.includes("LeakedPassword99"), "Webhook card must not leak raw password");
+    assert.equal(body.card.elements[0].tag, "div");
+    assert.equal(body.card.elements[0].text.tag, "lark_md");
+    assert.match(body.card.elements[0].text.content, new RegExp(ticket.id));
+    assert.ok(!body.card.elements[0].text.content.includes("LeakedPassword99"), "Webhook card must not leak raw password");
+    await mgr.flushWebhooks();
   } finally {
     if (prevUrl === undefined) delete process.env.AEGIS_FEISHU_WEBHOOK;
     else process.env.AEGIS_FEISHU_WEBHOOK = prevUrl;
     if (prevSecret === undefined) delete process.env.AEGIS_FEISHU_SIGN_SECRET;
     else process.env.AEGIS_FEISHU_SIGN_SECRET = prevSecret;
     await new Promise<void>((resolve) => mockHook.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Short-lived proxy & CLI flush slow (220ms) Feishu webhooks before exit, detect Feishu code!=0 errors, and Gateway blocks invalid approval tickets without spam", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-flush-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const approvalsFile = path.join(tmpDir, "approvals.json");
+  const mockDownstream = path.join(tmpDir, "mock-ds.mjs");
+  fs.writeFileSync(mockDownstream, "process.stdin.on('data', () => {});\n", "utf8");
+
+  let hitCount = 0;
+  let simulateFeishuSignError = false;
+  const slowHook = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      // Simulate real-world 220ms public internet HTTPS latency to open.feishu.cn!
+      setTimeout(() => {
+        hitCount++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (simulateFeishuSignError) {
+          res.end(JSON.stringify({ code: 19021, msg: "sign match fail" }));
+        } else {
+          res.end(JSON.stringify({ code: 0, msg: "success" }));
+        }
+      }, 220);
+    });
+  });
+
+  await new Promise<void>((resolve) => slowHook.listen(0, "127.0.0.1", () => resolve()));
+  const hookAddr = slowHook.address();
+  assert.ok(hookAddr && typeof hookAddr === "object");
+  const hookUrl = `http://127.0.0.1:${hookAddr.port}/feishu`;
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+
+  try {
+    // 1. Short-lived `aegis proxy` whose stdin closes IMMEDIATELY after sending REQUIRE_APPROVAL must NOT drop the 220ms webhook!
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn(
+        process.execPath,
+        [cliPath, "proxy", "--audit", auditFile, "--approvals", approvalsFile, "--", process.execPath, mockDownstream],
+        {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, AEGIS_FEISHU_WEBHOOK: hookUrl },
+        },
+      );
+      proc.on("error", reject);
+      proc.on("close", () => resolve());
+      proc.stdin.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "db_query", arguments: { env: "test", query: "DELETE FROM billing_orders WHERE id = 42" } },
+        }) + "\n",
+      );
+    });
+    assert.equal(hitCount, 1, "Short-lived proxy exited BEFORE 220ms Feishu webhook finished delivering!");
+
+    // 2. Short-lived `aegis eval` CLI hitting REQUIRE_APPROVAL also mints ticket & flushes 220ms Feishu webhook before exit!
+    const evalCode = await new Promise<number | null>((resolve) => {
+      const proc = spawn(
+        process.execPath,
+        [cliPath, "eval", "--audit", auditFile, "--approvals", approvalsFile, "--env", "test", "--proto", "sql", "DELETE FROM billing_orders WHERE id = 43"],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, AEGIS_FEISHU_WEBHOOK: hookUrl },
+        },
+      );
+      proc.on("close", resolve);
+    });
+    assert.equal(evalCode, 0);
+    assert.equal(hitCount, 2, "CLI `aegis eval` exited BEFORE 220ms Feishu webhook finished delivering!");
+
+    // 3. `aegis test-webhook` detects Feishu HTTP-200 `code: 19021` sign failure and exits with code 1!
+    simulateFeishuSignError = true;
+    const { code: failCode, out: failOut } = await new Promise<{ code: number | null; out: string }>((resolve) => {
+      let stdout = "";
+      const proc = spawn(process.execPath, [cliPath, "test-webhook", "--approvals", approvalsFile], {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, AEGIS_FEISHU_WEBHOOK: hookUrl },
+      });
+      proc.stdout.on("data", (c: Buffer) => (stdout += c.toString("utf8")));
+      proc.on("close", (code) => resolve({ code, out: stdout }));
+    });
+    assert.equal(failCode, 1, "Expected test-webhook to exit 1 when Feishu returns code=19021");
+    assert.match(failOut, /19021/);
+    simulateFeishuSignError = false;
+
+    // 4. HTTP Gateway with an INVALID `_aegisApprovalId` must return APPROVAL_INVALID immediately WITHOUT minting a new ticket or spamming Feishu!
+    const beforeSpamHits = hitCount;
+    const gw = await startHttpMcpGateway({
+      downstreamCmd: process.execPath,
+      downstreamArgs: [mockDownstream],
+      host: "127.0.0.1",
+      port: 0,
+      auditPath: auditFile,
+      approvalsPath: approvalsFile,
+      clients: [{ actor: "sean", role: "sre_admin", token: "tok_gw_apv" }],
+    });
+    try {
+      const prevEnv = process.env.AEGIS_FEISHU_WEBHOOK;
+      process.env.AEGIS_FEISHU_WEBHOOK = hookUrl;
+      try {
+        const res = await fetch(`http://127.0.0.1:${gw.port}/mcp`, {
+          method: "POST",
+          headers: { Authorization: "Bearer tok_gw_apv", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 9,
+            method: "tools/call",
+            params: {
+              name: "db_query",
+              arguments: { env: "test", query: "DELETE FROM billing_orders WHERE id = 99", _aegisApprovalId: "apv_bogus000000" },
+            },
+          }),
+        });
+        const body = (await res.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+        assert.equal(body.result.isError, true);
+        assert.match(body.result.content[0].text, /APPROVAL_INVALID/);
+        assert.equal(hitCount, beforeSpamHits, "Gateway must NOT spam webhook when invalid _aegisApprovalId is rejected!");
+      } finally {
+        if (prevEnv === undefined) delete process.env.AEGIS_FEISHU_WEBHOOK;
+        else process.env.AEGIS_FEISHU_WEBHOOK = prevEnv;
+      }
+    } finally {
+      await gw.close();
+    }
+  } finally {
+    await new Promise<void>((resolve) => slowHook.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

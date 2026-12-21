@@ -30,11 +30,20 @@ export function hashApprovalBinding(env: string, protocol: string, statement: st
     .digest("hex");
 }
 
+export interface WebhookDeliveryResult {
+  channel: "lark" | "slack" | "webhook";
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
 /**
- * Single-use, statement-bound approval store with optional Lark/Feishu, Slack, and generic webhook notifications.
+ * Single-use, statement-bound approval store with guaranteed-flush Lark/Feishu, Slack, and generic webhook notifications.
  * An approved ticket is cryptographically bound to (env, protocol, exact statement) and can only be consumed once.
  */
 export class ApprovalManager {
+  private readonly pendingWebhooks = new Set<Promise<void>>();
+
   constructor(private readonly storePath: string) {}
 
   private loadAll(): ApprovalTicket[] {
@@ -95,8 +104,36 @@ export class ApprovalManager {
         this.saveAll(tickets);
       }
     });
-    void this.notifyWebhooks(ticket);
+    this.enqueueWebhookNotification(ticket);
     return ticket;
+  }
+
+  /**
+   * Wait for all in-flight webhook deliveries to settle so short-lived CLI / stdio proxy processes
+   * never truncate outbound HTTPS notifications via `process.exit()`.
+   */
+  async flushWebhooks(): Promise<void> {
+    while (this.pendingWebhooks.size > 0) {
+      await Promise.allSettled([...this.pendingWebhooks]);
+    }
+  }
+
+  private enqueueWebhookNotification(ticket: ApprovalTicket): void {
+    const task = this.notifyWebhooks(ticket)
+      .then((results) => {
+        for (const r of results) {
+          if (!r.ok) {
+            process.stderr.write(`[aegis-webhook] ${r.channel} notification failed for ${ticket.id}: ${r.error || `HTTP ${r.status}`}\n`);
+          }
+        }
+      })
+      .catch((err) => {
+        process.stderr.write(`[aegis-webhook] Unexpected webhook error: ${err instanceof Error ? err.message : String(err)}\n`);
+      });
+    this.pendingWebhooks.add(task);
+    void task.finally(() => {
+      this.pendingWebhooks.delete(task);
+    });
   }
 
   decide(id: string, status: "APPROVED" | "REJECTED", decidedBy = "admin"): ApprovalTicket {
@@ -208,31 +245,113 @@ export class ApprovalManager {
     return tickets.slice(-Math.max(1, limit));
   }
 
-  private async notifyWebhooks(ticket: ApprovalTicket): Promise<void> {
+  /**
+   * Send a live connectivity test notification to all configured webhook channels and return per-channel diagnostics.
+   */
+  async sendTestNotification(actor = "cli-self-test"): Promise<WebhookDeliveryResult[]> {
+    const now = Date.now();
+    const dummyTicket: ApprovalTicket = {
+      id: "apv_selftest0000",
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 300_000).toISOString(),
+      actor,
+      env: "test",
+      protocol: "sql",
+      statement: "SELECT 'AegisMCP webhook connectivity check'",
+      statementHash: hashApprovalBinding("test", "sql", "SELECT 'AegisMCP webhook connectivity check'"),
+      ruleId: "WEBHOOK_SELF_TEST",
+      reason: "Manual connectivity verification via aegis test-webhook",
+      status: "PENDING",
+    };
+    return this.notifyWebhooks(dummyTicket);
+  }
+
+  private async postJsonWithRetry(
+    url: string,
+    payload: unknown,
+    validateBody?: (parsed: Record<string, unknown>) => string | null,
+  ): Promise<{ ok: boolean; status?: number; error?: string }> {
+    let lastError = "Unknown error";
+    let lastStatus: number | undefined;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(4500),
+        });
+        lastStatus = res.status;
+        const rawText = await res.text();
+
+        if (!res.ok) {
+          lastError = `HTTP ${res.status}: ${rawText.slice(0, 200)}`;
+          if (res.status >= 500 || res.status === 429) {
+            if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          return { ok: false, status: res.status, error: lastError };
+        }
+
+        if (validateBody && rawText.trim()) {
+          try {
+            const parsed = JSON.parse(rawText) as Record<string, unknown>;
+            const bodyErr = validateBody(parsed);
+            if (bodyErr) {
+              return { ok: false, status: res.status, error: bodyErr };
+            }
+          } catch {
+            // Non-JSON 2xx response accepted if no body error
+          }
+        }
+        return { ok: true, status: res.status };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    }
+    return { ok: false, status: lastStatus, error: lastError };
+  }
+
+  async notifyWebhooks(ticket: ApprovalTicket): Promise<WebhookDeliveryResult[]> {
     const larkUrl = process.env.AEGIS_LARK_WEBHOOK || process.env.AEGIS_FEISHU_WEBHOOK;
     const larkSecret = process.env.AEGIS_LARK_SIGN_SECRET || process.env.AEGIS_FEISHU_SIGN_SECRET;
+    const larkKeyword = process.env.AEGIS_LARK_KEYWORD || process.env.AEGIS_FEISHU_KEYWORD;
     const webhookUrl = process.env.AEGIS_WEBHOOK_URL;
     const slackUrl = process.env.AEGIS_SLACK_WEBHOOK;
-    if (!larkUrl && !webhookUrl && !slackUrl) return;
+
+    const tasks: Array<Promise<WebhookDeliveryResult>> = [];
 
     if (larkUrl) {
+      const safeStmt = ticket.statement.replace(/`/g, "'").replace(/\r?\n/g, " ");
+      const titlePrefix = larkKeyword ? `[${larkKeyword}] ` : "";
       const cardPayload: Record<string, unknown> = {
         msg_type: "interactive",
         card: {
+          config: { wide_screen_mode: true },
           header: {
-            title: { tag: "plain_text", content: `[AegisMCP] Approval Required (${ticket.env.toUpperCase()})` },
+            title: {
+              tag: "plain_text",
+              content: `${titlePrefix}[AegisMCP] Approval Required (${ticket.env.toUpperCase()})`,
+            },
             template: "orange",
           },
           elements: [
             {
-              tag: "markdown",
-              content: [
-                `**Ticket ID**: \`${ticket.id}\``,
-                `**Actor**: \`${ticket.actor}\` | **Env**: \`${ticket.env}\` | **Protocol**: \`${ticket.protocol}\``,
-                `**Rule**: \`${ticket.ruleId}\` (${ticket.reason})`,
-                `**Statement**:\n\`\`\`\n${ticket.statement}\n\`\`\``,
-                `**Approve Command**: \`aegis approve ${ticket.id} --by <approver>\``,
-              ].join("\n"),
+              tag: "div",
+              text: {
+                tag: "lark_md",
+                content: [
+                  `**Ticket ID**: \`${ticket.id}\``,
+                  `**Actor**: \`${ticket.actor}\` | **Env**: \`${ticket.env}\` | **Protocol**: \`${ticket.protocol}\``,
+                  `**Rule**: \`${ticket.ruleId}\` (${ticket.reason})`,
+                  `**Statement**: \`${safeStmt}\``,
+                  `**Approve Command**: \`aegis approve ${ticket.id} --by <approver>\``,
+                ].join("\n"),
+              },
             },
           ],
         },
@@ -246,12 +365,18 @@ export class ApprovalManager {
         cardPayload.timestamp = timestamp;
         cardPayload.sign = sign;
       }
-      await fetch(larkUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cardPayload),
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => {});
+      tasks.push(
+        this.postJsonWithRetry(larkUrl, cardPayload, (body) => {
+          // Feishu/Lark returns HTTP 200 even on auth/keyword/rate-limit errors with non-zero `code` or `StatusCode`!
+          if (typeof body.code === "number" && body.code !== 0) {
+            return `Lark/Feishu API code=${body.code} msg=${String(body.msg ?? "error")}`;
+          }
+          if (typeof body.StatusCode === "number" && body.StatusCode !== 0) {
+            return `Lark/Feishu API StatusCode=${body.StatusCode} StatusMessage=${String(body.StatusMessage ?? "error")}`;
+          }
+          return null;
+        }).then((r) => ({ channel: "lark" as const, ...r })),
+      );
     }
 
     if (webhookUrl) {
@@ -267,23 +392,16 @@ export class ApprovalManager {
         expiresAt: ticket.expiresAt,
         approveCommand: `aegis approve ${ticket.id} --by <approver>`,
       };
-      await fetch(webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => {});
+      tasks.push(this.postJsonWithRetry(webhookUrl, payload).then((r) => ({ channel: "webhook" as const, ...r })));
     }
 
     if (slackUrl) {
-      await fetch(slackUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: `[AegisMCP] Approval Required (${ticket.id}) env=${ticket.env} proto=${ticket.protocol}\nRule: ${ticket.ruleId}\nStatement: ${ticket.statement}\nRun: aegis approve ${ticket.id}`,
-        }),
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => {});
+      const payload = {
+        text: `[AegisMCP] Approval Required (${ticket.id}) env=${ticket.env} proto=${ticket.protocol}\nRule: ${ticket.ruleId}\nStatement: ${ticket.statement}\nRun: aegis approve ${ticket.id}`,
+      };
+      tasks.push(this.postJsonWithRetry(slackUrl, payload).then((r) => ({ channel: "slack" as const, ...r })));
     }
+
+    return Promise.all(tasks);
   }
 }

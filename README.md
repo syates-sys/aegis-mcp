@@ -92,6 +92,9 @@ node dist/src/cli.js approve apv_xxxxxxxxxxxx --by sean
 # Launch local Hold-and-Resume Security Console
 node dist/src/cli.js dashboard --port 17890
 
+# Send a live connectivity self-test to configured Lark/Feishu/Slack webhooks
+node dist/src/cli.js test-webhook
+
 # Verify SHA-256 hash-chained audit ledger integrity
 node dist/src/cli.js audit --verify
 ```

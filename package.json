@@ -1,6 +1,6 @@
 {
   "name": "aegis-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Deterministic Zero-Trust Security Firewall & Policy Kernel for AI Agents (MCP Proxy + SQL/Mongo/Redis Guard + Redaction + Hash-Chained Audit Ledger).",
   "author": "Sean Yates",
   "homepage": "https://github.com/syates-sys/aegis-mcp#readme",
