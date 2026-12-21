@@ -188,49 +188,98 @@ function synthesizeStructuredToolStatement(
   return null;
 }
 
-function extractFilesystemItems(toolName: string, args: Record<string, unknown>, fallbackEnv: string): ExtractedCheckItem[] {
+function pickStringArg(args: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
+function extractFilesystemItems(
+  toolName: string,
+  args: Record<string, unknown>,
+  fallbackEnv: string,
+): { items: ExtractedCheckItem[]; invalidReason?: string } {
   const lowerTool = toolName.trim().toLowerCase();
   const env = String(args.env ?? fallbackEnv ?? "").trim();
 
-  if (lowerTool === "move_file" || lowerTool === "rename_file" || lowerTool === "copy_file") {
-    const src = typeof args.source === "string" ? args.source.trim() : typeof args.from === "string" ? args.from.trim() : "";
-    const dst =
-      typeof args.destination === "string" ? args.destination.trim() : typeof args.to === "string" ? args.to.trim() : "";
-    const out: ExtractedCheckItem[] = [];
-    if (src) out.push({ env, protocol: "fs", statement: `${lowerTool === "copy_file" ? "READ" : "MOVE"} ${src}` });
-    if (dst) out.push({ env, protocol: "fs", statement: `WRITE ${dst}` });
-    return out;
-  }
-
-  if (Array.isArray(args.paths) && args.paths.length > 0 && (FS_READ_TOOL_RE.test(lowerTool) || FS_WRITE_TOOL_RE.test(lowerTool))) {
-    const op = FS_WRITE_TOOL_RE.test(lowerTool) ? "WRITE" : "READ";
-    return args.paths
-      .map((p) => String(p ?? "").trim())
-      .filter(Boolean)
-      .map((p) => ({ env, protocol: "fs" as const, statement: `${op} ${p}` }));
-  }
-
-  let rawPath = "";
-  for (const key of ["path", "file_path", "filePath", "target_file", "filename", "file", "uri", "dir", "directory", "folder", "root"]) {
-    const v = args[key];
-    if (typeof v === "string" && v.trim()) {
-      rawPath = v.trim();
-      break;
+  if (/^(?:move[_-]file|rename[_-]file|copy[_-]file)$/.test(lowerTool)) {
+    const src = pickStringArg(args, ["source", "from", "src", "source_path", "sourcePath", "old_path", "oldPath"]);
+    const dst = pickStringArg(args, [
+      "destination",
+      "to",
+      "dst",
+      "dest",
+      "dest_path",
+      "destPath",
+      "target",
+      "new_path",
+      "newPath",
+    ]);
+    if (!src || !dst) {
+      return {
+        items: [],
+        invalidReason: `Two-path filesystem tool "${toolName}" requires both source and destination string paths (fail-closed)`,
+      };
     }
+    const isCopy = lowerTool.startsWith("copy");
+    return {
+      items: [
+        { env, protocol: "fs", statement: `${isCopy ? "READ" : "MOVE"} ${src}` },
+        { env, protocol: "fs", statement: `WRITE ${dst}` },
+      ],
+    };
   }
+
+  if (args.paths !== undefined && (FS_READ_TOOL_RE.test(lowerTool) || FS_WRITE_TOOL_RE.test(lowerTool))) {
+    if (!Array.isArray(args.paths) || args.paths.length === 0) {
+      return {
+        items: [],
+        invalidReason: `Filesystem tool "${toolName}" requires a non-empty string array in "paths" (fail-closed)`,
+      };
+    }
+    const op = FS_WRITE_TOOL_RE.test(lowerTool) ? "WRITE" : "READ";
+    const items: ExtractedCheckItem[] = [];
+    for (let i = 0; i < args.paths.length; i++) {
+      const p = args.paths[i];
+      if (typeof p !== "string" || !p.trim()) {
+        return {
+          items: [],
+          invalidReason: `Filesystem tool "${toolName}" paths[${i}] must be a non-empty string (fail-closed)`,
+        };
+      }
+      items.push({ env, protocol: "fs", statement: `${op} ${p.trim()}` });
+    }
+    return { items };
+  }
+
+  const rawPath = pickStringArg(args, [
+    "path",
+    "file_path",
+    "filePath",
+    "target_file",
+    "filename",
+    "file",
+    "uri",
+    "dir",
+    "directory",
+    "folder",
+    "root",
+  ]);
 
   if (rawPath && (FS_READ_TOOL_RE.test(lowerTool) || FS_WRITE_TOOL_RE.test(lowerTool))) {
     let op = "READ";
     if (/delete|remove|unlink/i.test(lowerTool)) op = "DELETE";
     else if (/mkdir|create_directory/i.test(lowerTool)) op = "MKDIR";
-    else if (/list_directory|directory_tree/i.test(lowerTool)) op = "LIST";
+    else if (/list_directory|list-directory|directory_tree/i.test(lowerTool)) op = "LIST";
     else if (/search_files/i.test(lowerTool)) op = "SEARCH";
     else if (/get_file_info|stat/i.test(lowerTool)) op = "STAT";
     else if (FS_WRITE_TOOL_RE.test(lowerTool)) op = "WRITE";
-    return [{ env, protocol: "fs", statement: `${op} ${rawPath}` }];
+    return { items: [{ env, protocol: "fs", statement: `${op} ${rawPath}` }] };
   }
 
-  return [];
+  return { items: [] };
 }
 
 function inferSingleItem(args: Record<string, unknown>, ctx: ExtractionContext): ExtractedCheckItem | null {
@@ -345,9 +394,16 @@ export function extractMcpToolStatements(
     touchedEnvs.add(effectiveTopEnv.toLowerCase());
   }
 
-  const fsItems = extractFilesystemItems(ctx.toolName, args, ctx.defaultEnv || "");
-  if (fsItems.length > 0) {
-    for (const fi of fsItems) {
+  const fsExtracted = extractFilesystemItems(ctx.toolName, args, ctx.defaultEnv || "");
+  if (fsExtracted.invalidReason) {
+    return {
+      ok: false,
+      ruleId: "PROXY_FS_MISSING_PATH",
+      reason: fsExtracted.invalidReason,
+    };
+  }
+  if (fsExtracted.items.length > 0) {
+    for (const fi of fsExtracted.items) {
       items.push(fi);
       if (fi.env.trim()) touchedEnvs.add(fi.env.trim().toLowerCase());
     }

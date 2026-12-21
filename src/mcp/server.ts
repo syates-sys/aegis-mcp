@@ -9,7 +9,7 @@ import type { EvaluationDecision, FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-export const SERVER_VERSION = "0.6.2";
+export const SERVER_VERSION = "0.6.3";
 
 const TOOLS = [
   {

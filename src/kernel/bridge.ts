@@ -106,7 +106,9 @@ function mergeNativeAndTsDecision(
       ((nativeRes.ruleId === "SQL_MISSING_WHERE" && envCfg.requireWhereOnSqlMutation === false) ||
         (nativeRes.ruleId === "SQL_TAUTOLOGY_WHERE" && envCfg.blockTautologyWhere === false) ||
         ((nativeRes.ruleId === "SQL_DDL_BLOCKED" || nativeRes.ruleId === "SQL_FORBIDDEN_LEAD") && envCfg.blockDdl === false) ||
-        (nativeRes.ruleId === "MONGO_EMPTY_MANY_FILTER" && envCfg.requireNonEmptyFilterOnMongoMany === false));
+        (nativeRes.ruleId === "MONGO_EMPTY_MANY_FILTER" && envCfg.requireNonEmptyFilterOnMongoMany === false) ||
+        (nativeRes.ruleId === "MONGO_FORBIDDEN_METHOD" && envCfg.blockMongoDrop === false) ||
+        (nativeRes.ruleId === "REDIS_BLOCKED_CMD" && Array.isArray(envCfg.blockedRedisCommands)));
 
     if (!optedOutInGuardedCrud) {
       return {

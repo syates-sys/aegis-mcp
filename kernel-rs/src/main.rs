@@ -251,6 +251,55 @@ fn contains_word_ci(haystack: &str, word: &str) -> bool {
 
 /// Mask scalar function calls like `REPLACE(...)` or `INSERT(...)` and `CHARACTER SET`
 /// without masking standalone `REPLACE INTO` / `INSERT INTO` / `SET` clauses.
+fn fnv1a_hex8(s: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    format!("{:08X}", h)
+}
+
+fn mask_postgres_on_conflict_do(kw_safe: &str) -> String {
+    // Mask standard PostgreSQL/SQLite `ON CONFLICT ... DO NOTHING` and `ON CONFLICT ... DO UPDATE SET`
+    // inside INSERT upserts so `DO` and `UPDATE SET` do not false-positive admin/CTE checks,
+    // while keeping standalone `DO $$...$$` and writable-CTE `UPDATE <tbl> SET` strictly blocked.
+    let tokens: Vec<&str> = kw_safe.split_whitespace().collect();
+    let mut saw_on_conflict = false;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if i + 1 < tokens.len()
+            && tokens[i].eq_ignore_ascii_case("ON")
+            && tokens[i + 1].eq_ignore_ascii_case("CONFLICT")
+        {
+            saw_on_conflict = true;
+            out.push(tokens[i]);
+            out.push(tokens[i + 1]);
+            i += 2;
+            continue;
+        }
+        if saw_on_conflict && tokens[i].eq_ignore_ascii_case("DO") {
+            if i + 1 < tokens.len() && tokens[i + 1].eq_ignore_ascii_case("NOTHING") {
+                out.push("_upsert_nothing_");
+                i += 2;
+                continue;
+            }
+            if i + 2 < tokens.len()
+                && tokens[i + 1].eq_ignore_ascii_case("UPDATE")
+                && tokens[i + 2].eq_ignore_ascii_case("SET")
+            {
+                out.push("_upsert_set_");
+                i += 3;
+                continue;
+            }
+        }
+        out.push(tokens[i]);
+        i += 1;
+    }
+    out.join(" ")
+}
+
 fn mask_benign_sql_constructs(kw_safe: &str) -> String {
     let chars: Vec<char> = kw_safe.chars().collect();
     let n = chars.len();
@@ -564,7 +613,7 @@ fn is_col_or_param_token(tok: &str) -> bool {
     if tok == "?" || tok.starts_with('$') || tok == "_TUPLE_COL_" {
         return true;
     }
-    if tok == "_SUBQ_" || tok == "_LIST_" {
+    if tok == "_SUBQ_" || tok == "_LIST_" || tok == "''" || tok.starts_with("_STR_") {
         return false;
     }
     let first = tok.chars().next().unwrap_or('\0');
@@ -620,7 +669,7 @@ fn normalize_where_tokens(raw: Vec<String>) -> Result<Vec<String>, ()> {
                     let tag = if has_col {
                         format!("_FN_{}_{}_", fn_name, inner.join("_"))
                     } else {
-                        "''".to_string()
+                        format!("_STR_FN_{}_{}_", fn_name, inner.join("_"))
                     };
                     out.push(tag);
                 }
@@ -663,8 +712,28 @@ fn eval_atomic_predicate(atom: &[String]) -> BoolApprox {
     }
     let has_col = atom.iter().any(|t| is_col_or_param_token(t));
     if !has_col {
+        if atom.len() == 3 {
+            let op = atom[1].as_str();
+            if op == "=" || op == "<=>" {
+                return BoolApprox { taut: atom[0] == atom[2], contra: atom[0] != atom[2] };
+            }
+            if op == "!=" || op == "<>" {
+                return BoolApprox { taut: atom[0] != atom[2], contra: atom[0] == atom[2] };
+            }
+            if matches!(op, "<" | "<=" | ">" | ">=") {
+                if let (Ok(lv), Ok(rv)) = (atom[0].parse::<f64>(), atom[2].parse::<f64>()) {
+                    let ok = match op {
+                        "<" => lv < rv,
+                        "<=" => lv <= rv,
+                        ">" => lv > rv,
+                        _ => lv >= rv,
+                    };
+                    return BoolApprox { taut: ok, contra: !ok };
+                }
+            }
+        }
         let joined = atom.join(" ");
-        if matches!(joined.as_str(), "FALSE" | "0" | "1 = 0" | "'' != ''" | "'' <> ''" | "NOT TRUE" | "NOT 1") {
+        if matches!(joined.as_str(), "FALSE" | "0" | "NULL" | "NOT TRUE" | "NOT 1") {
             return BoolApprox { taut: false, contra: true };
         }
         return BoolApprox { taut: true, contra: false };
@@ -921,7 +990,7 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
                 kw_safe.push(' ');
             } else {
                 stripped.push_str(" '' ");
-                kw_safe.push_str(" '' ");
+                kw_safe.push_str(&format!(" _str_{}_ ", fnv1a_hex8(&inner)));
             }
             continue;
         }
@@ -958,11 +1027,12 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
         }
 
         if ch == '$' {
-            if let Some((_tlen, end_opt)) = match_dollar_quote(&chars, i) {
+            if let Some((tlen, end_opt)) = match_dollar_quote(&chars, i) {
                 match end_opt {
                     Some(after) => {
+                        let inner: String = chars[i + tlen..after - tlen].iter().collect();
                         stripped.push_str(" '' ");
-                        kw_safe.push_str(" '' ");
+                        kw_safe.push_str(&format!(" _str_{}_ ", fnv1a_hex8(&inner)));
                         i = after;
                         continue;
                     }
@@ -1136,13 +1206,19 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
         }
     }
 
+    let kw_for_admin = if lead == "INSERT" {
+        mask_postgres_on_conflict_do(&kw_safe)
+    } else {
+        kw_safe.clone()
+    };
+
     let admin_kws = [
         "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE", "CALL", "EXECUTE", "PREPARE",
         "DEALLOCATE", "FLUSH", "RESET", "PURGE", "KILL", "LOCK", "UNLOCK", "RENAME", "HANDLER",
         "LOAD", "SHUTDOWN", "COPY", "DO", "ATTACH", "DETACH",
     ];
     for kw in admin_kws {
-        if contains_word_ci(&kw_safe, kw) {
+        if contains_word_ci(&kw_for_admin, kw) {
             return deny("SQL_DDL_BLOCKED", format!("Forbidden DDL/admin keyword: {}", kw));
         }
     }
@@ -1187,8 +1263,8 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
         }
     }
     if lead == "INSERT" || lead == "REPLACE" {
-        let upper_kw = kw_safe.to_ascii_uppercase();
-        if upper_kw.contains("DELETE FROM") || (contains_word_ci(&kw_safe, "UPDATE") && contains_word_ci(&kw_safe, "SET")) {
+        let upper_kw = kw_for_admin.to_ascii_uppercase();
+        if upper_kw.contains("DELETE FROM") || (contains_word_ci(&kw_for_admin, "UPDATE") && contains_word_ci(&kw_for_admin, "SET")) {
             return deny("SQL_NESTED_DML_SMUGGLE", "Nested writable-CTE DELETE/UPDATE inside INSERT/REPLACE is forbidden");
         }
     }
@@ -1795,10 +1871,19 @@ fn evaluate_fs(env: &str, mode: &str, stmt: &str) -> Decision {
     let mut split_it = trimmed.splitn(2, char::is_whitespace);
     let op = split_it.next().unwrap_or("").to_ascii_uppercase();
     let mut raw_target = split_it.next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').trim();
-    if let Some(stripped_uri) = raw_target.strip_prefix("file://localhost") {
-        raw_target = stripped_uri;
-    } else if let Some(stripped_uri) = raw_target.strip_prefix("file://") {
-        raw_target = stripped_uri;
+    if raw_target.len() >= 16 && raw_target[..16].eq_ignore_ascii_case("file://localhost") {
+        raw_target = &raw_target[16..];
+    } else if raw_target.len() >= 7 && raw_target[..7].eq_ignore_ascii_case("file://") {
+        raw_target = &raw_target[7..];
+    }
+    let rt_bytes = raw_target.as_bytes();
+    if rt_bytes.len() >= 4
+        && rt_bytes[0] == b'/'
+        && rt_bytes[1].is_ascii_alphabetic()
+        && rt_bytes[2] == b':'
+        && (rt_bytes[3] == b'/' || rt_bytes[3] == b'\\')
+    {
+        raw_target = &raw_target[1..];
     }
 
     let read_ops = ["READ", "LIST", "STAT", "SEARCH", "HEAD", "TAIL", "EXISTS"];
@@ -2090,9 +2175,65 @@ fn evaluate_shell_depth(env: &str, mode: &str, stmt: &str, depth: usize) -> Deci
             let t = deobfuscate_shell_token(&seg[verb_idx]);
             if t.contains('=') && !t.starts_with('-') && !t.starts_with('/') {
                 verb_idx += 1;
-            } else {
+                continue;
+            }
+            let w = base_cmd_verb(&seg[verb_idx]);
+            if w == "env" {
+                let mut probe = verb_idx + 1;
+                while probe < seg.len() {
+                    let pt = deobfuscate_shell_token(&seg[probe]);
+                    if pt.starts_with('-') || (pt.contains('=') && !pt.starts_with('/')) {
+                        probe += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if probe < seg.len() {
+                    verb_idx = probe;
+                    continue;
+                }
                 break;
             }
+            if matches!(
+                w.as_str(),
+                "command" | "builtin" | "nohup" | "time" | "setsid" | "stdbuf" | "nice" | "ionice" | "xargs"
+            ) {
+                verb_idx += 1;
+                while verb_idx < seg.len() {
+                    let ft = deobfuscate_shell_token(&seg[verb_idx]);
+                    if ft == "--" {
+                        verb_idx += 1;
+                        break;
+                    }
+                    if ft.starts_with('-') {
+                        let takes_val = matches!(
+                            ft.as_str(),
+                            "-n" | "-c" | "-I" | "-L" | "-P" | "-s" | "-d" | "-a" | "-E"
+                        ) && (w == "nice" || w == "ionice" || w == "xargs");
+                        verb_idx += if takes_val && verb_idx + 1 < seg.len() { 2 } else { 1 };
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            if w == "timeout" {
+                verb_idx += 1;
+                while verb_idx < seg.len() {
+                    let ft = deobfuscate_shell_token(&seg[verb_idx]);
+                    if ft.starts_with('-') {
+                        let takes_val = matches!(ft.as_str(), "-k" | "-s");
+                        verb_idx += if takes_val && verb_idx + 1 < seg.len() { 2 } else { 1 };
+                        continue;
+                    }
+                    break;
+                }
+                if verb_idx < seg.len() {
+                    verb_idx += 1; // skip timeout duration token
+                }
+                continue;
+            }
+            break;
         }
         if verb_idx >= seg.len() {
             continue;
@@ -2101,9 +2242,13 @@ fn evaluate_shell_depth(env: &str, mode: &str, stmt: &str, depth: usize) -> Deci
         let args: Vec<String> = seg[verb_idx + 1..].iter().map(|a| deobfuscate_shell_token(a)).collect();
         let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
 
-        // Recursively inspect `sh -c "..."`, `bash -c "..."`, `zsh -c "..."`, and `eval "..."` payloads!
-        if matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish") {
-            if let Some(c_pos) = lower_args.iter().position(|a| a == "-c" || (a.starts_with('-') && a.ends_with('c') && !a.starts_with("--"))) {
+        // Recursively inspect `sh -c "..."`, `bash -c "..."`, `zsh -c "..."`, `pwsh -c "..."`, and `eval "..."` payloads!
+        if matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "pwsh" | "powershell") {
+            if let Some(c_pos) = lower_args.iter().position(|a| {
+                a == "-c"
+                    || a == "-command"
+                    || (a.starts_with('-') && a.ends_with('c') && !a.starts_with("--"))
+            }) {
                 if let Some(inner_cmd) = args.get(c_pos + 1) {
                     let sub_dec = evaluate_shell_depth(env, mode, inner_cmd, depth + 1);
                     if sub_dec.decision != "ALLOW" {
@@ -2118,9 +2263,11 @@ fn evaluate_shell_depth(env: &str, mode: &str, stmt: &str, depth: usize) -> Deci
                 return sub_dec;
             }
         }
-        // Inspect inline interpreter `-c`/`-e`/`-r` scripts (`python3 -c`, `node -e`, `perl -e`, `ruby -e`, `php -r`)
-        if matches!(verb.as_str(), "python" | "python3" | "node" | "perl" | "ruby" | "php")
-            && lower_args.iter().any(|a| matches!(a.as_str(), "-c" | "-e" | "-r"))
+        // Inspect inline interpreter `-c`/`-e`/`-r` scripts (`python3.x -c`, `node -e`, `perl -e`, `ruby -e`, `php -r`)
+        let is_script_runtime = verb.starts_with("python")
+            || matches!(verb.as_str(), "node" | "nodejs" | "deno" | "bun" | "perl" | "ruby" | "php");
+        if is_script_runtime
+            && lower_args.iter().any(|a| matches!(a.as_str(), "-c" | "-e" | "-r" | "--eval"))
         {
             let joined_script = lower_args.join(" ");
             for bad_inline in [
@@ -2147,9 +2294,9 @@ fn evaluate_shell_depth(env: &str, mode: &str, stmt: &str, depth: usize) -> Deci
         }
 
         if has_pipe_or_subst && seg_idx > 0 {
-            let is_shell_interp = matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "eval" | "exec" | "source");
+            let is_shell_interp = matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "pwsh" | "powershell" | "eval" | "exec" | "source");
             let is_script_stdin = saw_fetcher
-                && matches!(verb.as_str(), "python" | "python3" | "node" | "perl" | "ruby" | "php")
+                && is_script_runtime
                 && (lower_args.is_empty() || lower_args.iter().any(|a| a == "-" || a == "-c" || a == "-e"));
             if is_shell_interp || is_script_stdin {
                 return deny("SHELL_PIPE_TO_EXEC", format!("Piping input into interpreter \"{}\" is forbidden", verb));

@@ -225,7 +225,7 @@ function renderDashboardHtml(): string {
         <span class="sub">Test SQL, MongoDB, Redis, Filesystem, or Shell guardrails directly against the native Rust kernel</span>
       </div>
       <div class="sandbox-row">
-        <select id="sbEnv"><option value="prod">env: prod</option><option value="test">env: test</option></select>
+        <select id="sbEnv"><option value="prod">env: prod</option><option value="test">env: test</option><option value="dev">env: dev</option></select>
         <select id="sbProto"><option value="sql">sql</option><option value="mongo">mongo</option><option value="redis">redis</option><option value="fs">fs</option><option value="shell">shell</option></select>
         <input id="sbStmt" class="sandbox-input" type="text" value="DELETE FROM users WHERE id = 5 OR 1=1" placeholder="Enter SQL, Mongo, or Redis statement..." />
         <button id="sbRunBtn" class="btn-accent" type="button">Evaluate Kernel</button>
@@ -428,6 +428,22 @@ function renderDashboardHtml(): string {
     if (data.policy) {
       document.getElementById("policyMeta").textContent =
         data.policy.policyName + " · envs: " + data.policy.environments.join(", ") + " · unknownTools: " + data.policy.unknownToolPolicy;
+      const sbEnv = document.getElementById("sbEnv");
+      if (Array.isArray(data.policy.environments) && data.policy.environments.length > 0) {
+        const cur = sbEnv.value;
+        const existing = Array.from(sbEnv.options).map(o => o.value).join(",");
+        const nextList = data.policy.environments.join(",");
+        if (existing !== nextList) {
+          sbEnv.replaceChildren();
+          for (const envName of data.policy.environments) {
+            const opt = document.createElement("option");
+            opt.value = envName;
+            opt.textContent = "env: " + envName;
+            sbEnv.appendChild(opt);
+          }
+          if (data.policy.environments.includes(cur)) sbEnv.value = cur;
+        }
+      }
     }
     const badge = document.getElementById("chainBadge");
     badge.textContent = data.integrity.ok ? "SHA-256 Chain Verified" : ("TAMPERED @ #" + data.integrity.brokenAtSeq);

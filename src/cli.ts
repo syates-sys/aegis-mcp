@@ -43,10 +43,10 @@ function usage(): string {
     "  aegis test-webhook [--actor <name>]",
     "",
     "Runtime & Policy:",
-    "  aegis proxy [--policy path] [--default-env prod|test] [--default-proto sql|mongo|redis|fs|shell] [--strict-tools] [--hold-approvals] [--downstream-framing auto|newline|content-length] -- <cmd> [args...]",
-    "  aegis gateway [--host 127.0.0.1] [--port 17891] [--tokens json-or-path] [--default-env prod|test] [--strict-tools] [--hold-approvals] -- <cmd> [args...]",
+    "  aegis proxy [--policy path] [--default-env dev|test|prod] [--default-proto sql|mongo|redis|fs|shell] [--strict-tools] [--hold-approvals] [--downstream-framing auto|newline|content-length] -- <cmd> [args...]",
+    "  aegis gateway [--host 127.0.0.1] [--port 17891] [--tokens json-or-path] [--default-env dev|test|prod] [--strict-tools] [--hold-approvals] -- <cmd> [args...]",
     "  aegis dashboard [--host 127.0.0.1] [--port 17890] [--audit path] [--approvals path]",
-    "  aegis eval --env <prod|test> --proto <sql|mongo|redis|fs|shell> [--role name] [--approval id] [--policy path] <statement>",
+    "  aegis eval --env <dev|test|prod> --proto <sql|mongo|redis|fs|shell> [--role name] [--approval id] [--policy path] <statement>",
     "  aegis approvals [--limit 20] [--approvals path]",
     "  aegis approve <ticketId> [--by <name>] [--approvals path]",
     "  aegis reject <ticketId> [--by <name>] [--approvals path]",
@@ -143,6 +143,17 @@ function renderStarterPolicyYaml(defaultEnv: string, defaultProto: FirewallProto
     "      - secret",
     "      - api_key",
     "      - token",
+    "    blockedRedisCommands:",
+    "      - FLUSHALL",
+    "      - EVAL",
+    "      - EVALSHA",
+    "      - SCRIPT",
+    "      - CONFIG",
+    "      - SHUTDOWN",
+    "      - SLAVEOF",
+    "      - REPLICAOF",
+    "      - MODULE",
+    "      - DEBUG",
     "    requireApprovalPatterns: []",
     "",
   ].join("\n");
@@ -285,7 +296,10 @@ async function main(): Promise<void> {
       return;
     }
     fs.mkdirSync(path.dirname(outFile), { recursive: true });
-    fs.writeFileSync(outFile, renderStarterPolicyYaml(envTarget, presetInfo.proto, strict), "utf8");
+    fs.writeFileSync(outFile, renderStarterPolicyYaml(envTarget, presetInfo.proto, strict), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
 
     const useLocalBin = Boolean(flags.local);
     const sharedTailArgs = [
@@ -424,9 +438,14 @@ async function main(): Promise<void> {
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
     const port = flags.port ? Number(flags.port) : 17890;
     const token = typeof flags.token === "string" ? flags.token : undefined;
-    void startDashboardServer({ host, port, adminToken: token, policyPath, auditPath, approvalsPath, kernelBinPath }).then((info) => {
-      console.log(`AegisMCP Security Console listening at: ${info.url}`);
-    });
+    void startDashboardServer({ host, port, adminToken: token, policyPath, auditPath, approvalsPath, kernelBinPath })
+      .then((info) => {
+        console.log(`AegisMCP Security Console listening at: ${info.url}`);
+      })
+      .catch((err) => {
+        console.error(`[aegis-dashboard] Failed to start: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      });
     return;
   }
 
@@ -462,9 +481,14 @@ async function main(): Promise<void> {
       defaultEnv,
       defaultProtocol: defaultProto,
       strictTools,
-    }).then((gw) => {
-      console.log(`AegisMCP Zero-Trust HTTP Gateway listening on http://${host}:${gw.port}/mcp`);
-    });
+    })
+      .then((gw) => {
+        console.log(`AegisMCP Zero-Trust HTTP Gateway listening on http://${host}:${gw.port}/mcp`);
+      })
+      .catch((err) => {
+        console.error(`[aegis-gateway] Failed to start: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      });
     return;
   }
 

@@ -521,13 +521,29 @@ export function startMcpSecurityProxy(opts: {
           const allowed = (roleCfg?.allowedEnvs ?? []).map((e) => e.trim().toLowerCase());
           for (const e of touchedEnvs) {
             if (!roleCfg || (!allowed.includes(e) && !allowed.includes("*"))) {
+              const rbacReason = `Role "${opts.role}" cannot access env="${e}"`;
+              const audit = ledger.append({
+                actor: `mcp-proxy:${toolName}`,
+                statement: JSON.stringify(args).slice(0, 512),
+                result: {
+                  decision: "DENY",
+                  ruleId: "RBAC_ENV_FORBIDDEN",
+                  reason: rbacReason,
+                  env: e,
+                  protocol: opts.defaultProtocol || policy.defaultProtocol || "sql",
+                  isMutation: false,
+                  requireReadAfterWrite: false,
+                  sessionReadOnly: true,
+                },
+                durationMs: 0,
+              });
               sendToAgent(
                 {
                   jsonrpc: "2.0",
                   id: msg.id ?? null,
                   result: {
                     isError: true,
-                    content: [{ type: "text", text: `[AEGIS-DENY] (RBAC_ENV_FORBIDDEN) Role "${opts.role}" cannot access env="${e}"` }],
+                    content: [{ type: "text", text: `[AEGIS-DENY] (RBAC_ENV_FORBIDDEN, auditSeq=${audit.seq}) ${rbacReason}` }],
                   },
                 },
                 useContentLength,

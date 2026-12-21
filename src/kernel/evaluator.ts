@@ -114,9 +114,30 @@ const REDIS_READ_CMDS = new Set([
   "DBSIZE",
   "INFO",
   "SCAN",
+  "KEYS",
+]);
+
+const REDIS_ALWAYS_FORBIDDEN_CMDS = new Set([
+  "FLUSHALL",
+  "EVAL",
+  "EVALSHA",
+  "SCRIPT",
+  "CONFIG",
+  "SHUTDOWN",
+  "SLAVEOF",
+  "REPLICAOF",
+  "MODULE",
+  "DEBUG",
+  "ACL",
+  "BGSAVE",
+  "BGREWRITEAOF",
+  "SAVE",
+  "MIGRATE",
+  "RESTORE",
 ]);
 
 const REDIS_WRITE_CMDS = new Set([
+  "FLUSHDB",
   "SET",
   "SETEX",
   "PSETEX",
@@ -252,14 +273,17 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
   return { tables: [], multiTableAmbiguous: false };
 }
 
-function matchDollarQuote(s: string, start: number): { matched: false } | { matched: true; end: number | null } {
+function matchDollarQuote(
+  s: string,
+  start: number,
+): { matched: false } | { matched: true; tagLen: number; end: number | null } {
   if (s[start] !== "$") return { matched: false };
   const rest = s.slice(start);
   const m = rest.match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
   if (!m) return { matched: false };
   const tag = m[0];
   const closeIdx = s.indexOf(tag, start + tag.length);
-  return { matched: true, end: closeIdx === -1 ? null : closeIdx + tag.length };
+  return { matched: true, tagLen: tag.length, end: closeIdx === -1 ? null : closeIdx + tag.length };
 }
 
 interface BoolApprox {
@@ -292,9 +316,48 @@ const NON_COL_WHERE_WORDS = new Set([
   "_LIST_",
 ]);
 
+function fnv1aHex8(s: string): string {
+  let h = 0x811c9dc5;
+  const bytes = Buffer.from(s, "utf8");
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).toUpperCase().padStart(8, "0");
+}
+
+function maskPostgresOnConflictDo(kwSafe: string): string {
+  const tokens = kwSafe.trim().split(/\s+/);
+  let sawOnConflict = false;
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; ) {
+    if (i + 1 < tokens.length && /^ON$/i.test(tokens[i]) && /^CONFLICT$/i.test(tokens[i + 1])) {
+      sawOnConflict = true;
+      out.push(tokens[i], tokens[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (sawOnConflict && /^DO$/i.test(tokens[i])) {
+      if (i + 1 < tokens.length && /^NOTHING$/i.test(tokens[i + 1])) {
+        out.push("_upsert_nothing_");
+        i += 2;
+        continue;
+      }
+      if (i + 2 < tokens.length && /^UPDATE$/i.test(tokens[i + 1]) && /^SET$/i.test(tokens[i + 2])) {
+        out.push("_upsert_set_");
+        i += 3;
+        continue;
+      }
+    }
+    out.push(tokens[i]);
+    i++;
+  }
+  return out.join(" ");
+}
+
 function isColOrParamWhereToken(tok: string): boolean {
   if (tok === "?" || tok.startsWith("$") || tok === "_TUPLE_COL_") return true;
-  if (tok === "_SUBQ_" || tok === "_LIST_") return false;
+  if (tok === "_SUBQ_" || tok === "_LIST_" || tok === "''" || tok.startsWith("_STR_")) return false;
   return /^[A-Z_]/.test(tok) && !NON_COL_WHERE_WORDS.has(tok);
 }
 
@@ -334,7 +397,7 @@ function normalizeWhereTokens(raw: string[]): string[] | null {
         } else {
           const fnName = out.pop()!;
           const hasCol = inner.some(isColOrParamWhereToken);
-          out.push(hasCol ? `_FN_${fnName}_${inner.join("_")}_` : "''");
+          out.push(hasCol ? `_FN_${fnName}_${inner.join("_")}_` : `_STR_FN_${fnName}_${inner.join("_")}_`);
         }
         i = close + 1;
         continue;
@@ -371,16 +434,25 @@ function evalAtomicWherePredicate(atom: string[]): BoolApprox {
     return { taut: false, contra: true };
   }
   if (!atom.some(isColOrParamWhereToken)) {
+    if (atom.length === 3) {
+      const op = atom[1];
+      if (op === "=" || op === "<=>") {
+        return { taut: atom[0] === atom[2], contra: atom[0] !== atom[2] };
+      }
+      if (op === "!=" || op === "<>") {
+        return { taut: atom[0] !== atom[2], contra: atom[0] === atom[2] };
+      }
+      if (op === "<" || op === "<=" || op === ">" || op === ">=") {
+        const lv = Number(atom[0]);
+        const rv = Number(atom[2]);
+        if (Number.isFinite(lv) && Number.isFinite(rv)) {
+          const ok = op === "<" ? lv < rv : op === "<=" ? lv <= rv : op === ">" ? lv > rv : lv >= rv;
+          return { taut: ok, contra: !ok };
+        }
+      }
+    }
     const joined = atom.join(" ");
-    if (
-      joined === "FALSE" ||
-      joined === "0" ||
-      joined === "1 = 0" ||
-      joined === "'' != ''" ||
-      joined === "'' <> ''" ||
-      joined === "NOT TRUE" ||
-      joined === "NOT 1"
-    ) {
+    if (joined === "FALSE" || joined === "0" || joined === "NULL" || joined === "NOT TRUE" || joined === "NOT 1") {
       return { taut: false, contra: true };
     }
     return { taut: true, contra: false };
@@ -657,7 +729,7 @@ function scanSql(
         keywordSafe += ` _dq_${inner} `;
       } else {
         stripped += " '' ";
-        keywordSafe += " '' ";
+        keywordSafe += ` _str_${fnv1aHex8(inner)}_ `;
       }
       continue;
     }
@@ -693,8 +765,9 @@ function scanSql(
         if (dq.end === null) {
           return { ok: false, ruleId: "SQL_UNTERMINATED_DOLLAR_STR", reason: "Unterminated PostgreSQL dollar-quoted string" };
         }
+        const inner = sql.slice(i + dq.tagLen, dq.end - dq.tagLen);
         stripped += " '' ";
-        keywordSafe += " '' ";
+        keywordSafe += ` _str_${fnv1aHex8(inner)}_ `;
         i = dq.end;
         continue;
       }
@@ -861,15 +934,16 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
     if (ruleId === "SQL_LOCK_CLAUSE") continue;
     if (re.test(keywordSafe)) return deny(req, ruleId, reason, envCfg);
   }
-  if (envCfg.blockDdl !== false && SQL_FORBIDDEN_ADMIN_RE.test(keywordSafe)) {
+  const kwForAdmin = lead === "INSERT" ? maskPostgresOnConflictDo(keywordSafe) : keywordSafe;
+  if (envCfg.blockDdl !== false && SQL_FORBIDDEN_ADMIN_RE.test(kwForAdmin)) {
     return deny(req, "SQL_DDL_BLOCKED", "DDL or admin SQL keyword is forbidden even in guarded_crud mode", envCfg);
   }
-  if (envCfg.blockDdl === false && SQL_ALWAYS_FORBIDDEN_ADMIN_RE.test(keywordSafe)) {
+  if (envCfg.blockDdl === false && SQL_ALWAYS_FORBIDDEN_ADMIN_RE.test(kwForAdmin)) {
     return deny(req, "SQL_ADMIN_BLOCKED", "Administrative, privilege, or file/process SQL keyword is forbidden", envCfg);
   }
   if (
     (lead === "INSERT" || lead === "REPLACE" || isDevDdlLead) &&
-    (/\bDELETE\s+FROM\b/i.test(keywordSafe) || /\bUPDATE\s+[a-zA-Z0-9_.]+\s+SET\b/i.test(keywordSafe))
+    (/\bDELETE\s+FROM\b/i.test(kwForAdmin) || /\bUPDATE\s+[a-zA-Z0-9_.]+\s+SET\b/i.test(kwForAdmin))
   ) {
     return deny(
       req,
@@ -1140,7 +1214,8 @@ function evaluateMongo(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evalu
   }
 
   const isRead = MONGO_READ_METHODS.has(method);
-  const isWrite = MONGO_WRITE_METHODS.has(method);
+  const isOptedInDrop = envCfg.mode === "guarded_crud" && envCfg.blockMongoDrop === false && method === "drop";
+  const isWrite = MONGO_WRITE_METHODS.has(method) || isOptedInDrop;
 
   if (envCfg.mode === "strict_read_only" && !isRead) {
     return deny(req, "MONGO_PROD_READ_ONLY", `Environment "${req.env}" is strict_read_only; "${method}" is forbidden`, envCfg);
@@ -1305,6 +1380,9 @@ function evaluateRedis(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evalu
     return deny(req, "REDIS_EMPTY_OR_UNTERMINATED", "Empty Redis command or unterminated quote", envCfg);
   }
   const cmd = args[0].toUpperCase();
+  if (REDIS_ALWAYS_FORBIDDEN_CMDS.has(cmd)) {
+    return deny(req, "REDIS_BLOCKED_CMD", `Redis dangerous/admin command "${cmd}" is permanently blocked`, envCfg);
+  }
   const blocked = new Set((envCfg.blockedRedisCommands ?? ["KEYS", "FLUSHDB", "FLUSHALL", "EVAL", "CONFIG", "SHUTDOWN"]).map((c) => c.toUpperCase()));
   if (blocked.has(cmd)) {
     return deny(req, "REDIS_BLOCKED_CMD", `Redis command "${cmd}" is blocked by policy`, envCfg);
@@ -1351,7 +1429,7 @@ function evaluateRedis(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evalu
   if (!REDIS_WRITE_CMDS.has(cmd)) {
     return deny(req, "REDIS_UNKNOWN_CMD", `Redis command "${cmd}" is not in the guarded allowlist`, envCfg);
   }
-  if (args.length < 2) {
+  if (cmd !== "FLUSHDB" && args.length < 2) {
     return deny(req, "REDIS_MISSING_KEY", `Redis write command "${cmd}" requires a key argument`, envCfg);
   }
 
@@ -1514,6 +1592,9 @@ function evaluateFs(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluati
     rawTarget = rawTarget.slice("file://localhost".length);
   } else if (/^file:\/\//i.test(rawTarget)) {
     rawTarget = rawTarget.slice("file://".length);
+  }
+  if (/^\/[a-zA-Z]:[/\\]/.test(rawTarget)) {
+    rawTarget = rawTarget.slice(1);
   }
 
   const isRead = FS_READ_OPS.has(op);
@@ -1852,8 +1933,58 @@ function evaluateShell(req: EvaluationRequest, envCfg: EnvironmentPolicy, depth 
     let verbIdx = 0;
     while (verbIdx < seg.length) {
       const t = deobfuscateShellToken(seg[verbIdx]);
-      if (t.includes("=") && !t.startsWith("-") && !t.startsWith("/")) verbIdx++;
-      else break;
+      if (t.includes("=") && !t.startsWith("-") && !t.startsWith("/")) {
+        verbIdx++;
+        continue;
+      }
+      const w = baseCmdVerb(seg[verbIdx]);
+      if (w === "env") {
+        let probe = verbIdx + 1;
+        while (probe < seg.length) {
+          const pt = deobfuscateShellToken(seg[probe]);
+          if (pt.startsWith("-") || (pt.includes("=") && !pt.startsWith("/"))) probe++;
+          else break;
+        }
+        if (probe < seg.length) {
+          verbIdx = probe;
+          continue;
+        }
+        break;
+      }
+      if (["command", "builtin", "nohup", "time", "setsid", "stdbuf", "nice", "ionice", "xargs"].includes(w)) {
+        verbIdx++;
+        while (verbIdx < seg.length) {
+          const ft = deobfuscateShellToken(seg[verbIdx]);
+          if (ft === "--") {
+            verbIdx++;
+            break;
+          }
+          if (ft.startsWith("-")) {
+            const takesVal =
+              ["-n", "-c", "-I", "-L", "-P", "-s", "-d", "-a", "-E"].includes(ft) &&
+              (w === "nice" || w === "ionice" || w === "xargs");
+            verbIdx += takesVal && verbIdx + 1 < seg.length ? 2 : 1;
+            continue;
+          }
+          break;
+        }
+        continue;
+      }
+      if (w === "timeout") {
+        verbIdx++;
+        while (verbIdx < seg.length) {
+          const ft = deobfuscateShellToken(seg[verbIdx]);
+          if (ft.startsWith("-")) {
+            const takesVal = ft === "-k" || ft === "-s";
+            verbIdx += takesVal && verbIdx + 1 < seg.length ? 2 : 1;
+            continue;
+          }
+          break;
+        }
+        if (verbIdx < seg.length) verbIdx++; // skip timeout duration token
+        continue;
+      }
+      break;
     }
     if (verbIdx >= seg.length) continue;
 
@@ -1861,8 +1992,10 @@ function evaluateShell(req: EvaluationRequest, envCfg: EnvironmentPolicy, depth 
     const args = seg.slice(verbIdx + 1).map(deobfuscateShellToken);
     const lowerArgs = args.map((a) => a.toLowerCase());
 
-    if (["sh", "bash", "zsh", "dash", "ksh", "fish"].includes(verb)) {
-      const cPos = lowerArgs.findIndex((a) => a === "-c" || (a.startsWith("-") && a.endsWith("c") && !a.startsWith("--")));
+    if (["sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell"].includes(verb)) {
+      const cPos = lowerArgs.findIndex(
+        (a) => a === "-c" || a === "-command" || (a.startsWith("-") && a.endsWith("c") && !a.startsWith("--")),
+      );
       if (cPos !== -1 && args[cPos + 1] !== undefined) {
         const subDec = evaluateShell({ ...req, statement: args[cPos + 1] }, envCfg, depth + 1);
         if (subDec.decision !== "ALLOW") return subDec;
@@ -1872,10 +2005,9 @@ function evaluateShell(req: EvaluationRequest, envCfg: EnvironmentPolicy, depth 
       const subDec = evaluateShell({ ...req, statement: args.join(" ") }, envCfg, depth + 1);
       if (subDec.decision !== "ALLOW") return subDec;
     }
-    if (
-      ["python", "python3", "node", "perl", "ruby", "php"].includes(verb) &&
-      lowerArgs.some((a) => a === "-c" || a === "-e" || a === "-r")
-    ) {
+    const isScriptRuntime =
+      verb.startsWith("python") || ["node", "nodejs", "deno", "bun", "perl", "ruby", "php"].includes(verb);
+    if (isScriptRuntime && lowerArgs.some((a) => a === "-c" || a === "-e" || a === "-r" || a === "--eval")) {
       const joinedScript = lowerArgs.join(" ");
       for (const badInline of [
         ".ssh",
@@ -1899,15 +2031,15 @@ function evaluateShell(req: EvaluationRequest, envCfg: EnvironmentPolicy, depth 
     }
 
     if (verb === "curl" || verb === "wget" || verb === "base64" || verb === "openssl" || verb === "xxd") sawFetcher = true;
-    if (["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "exec", "source"].includes(verb)) sawShellInterp = true;
+    if (["sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "eval", "exec", "source"].includes(verb)) sawShellInterp = true;
     if (verb === "curl" || verb === "wget" || verb === "nc" || verb === "ncat" || verb === "netcat" || verb === "socat") sawNetSink = true;
     if (verb === "env" || verb === "printenv" || verb === "set" || verb === "export") sawEnvDump = true;
 
     if (hasPipeOrSubst && segIdx > 0) {
-      const isShellInterp = ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "exec", "source"].includes(verb);
+      const isShellInterp = ["sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "eval", "exec", "source"].includes(verb);
       const isScriptStdin =
         sawFetcher &&
-        ["python", "python3", "node", "perl", "ruby", "php"].includes(verb) &&
+        isScriptRuntime &&
         (lowerArgs.length === 0 || lowerArgs.some((a) => a === "-" || a === "-c" || a === "-e"));
       if (isShellInterp || isScriptStdin) {
         return deny(req, "SHELL_PIPE_TO_EXEC", `Piping input into interpreter "${verb}" is forbidden`, envCfg);

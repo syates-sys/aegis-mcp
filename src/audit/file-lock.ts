@@ -11,7 +11,7 @@ export function withFileLock<T>(targetPath: string, fn: () => T, staleMs = 10_00
 
   while (Date.now() < deadline) {
     try {
-      const fd = fs.openSync(lockPath, "wx");
+      const fd = fs.openSync(lockPath, "wx", 0o600);
       fs.writeSync(fd, String(process.pid));
       fs.closeSync(fd);
       acquired = true;
