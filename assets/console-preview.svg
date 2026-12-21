@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510" role="img" aria-label="AegisMCP Zero-Trust Security Console Preview">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d121c"/>
+      <stop offset="100%" stop-color="#090d14"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="510" rx="12" fill="url(#bgGrad)" stroke="#233044" stroke-width="1.5"/>
+  <!-- Window chrome -->
+  <rect x="1" y="1" width="958" height="38" rx="11" fill="#131a26"/>
+  <line x1="1" y1="39" x2="959" y2="39" stroke="#233044" stroke-width="1"/>
+  <circle cx="22" cy="20" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="20" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="20" r="5.5" fill="#27c93f"/>
+  <text x="480" y="24" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">127.0.0.1:17890 — AegisMCP Zero-Trust Security Console (Rust Policy Daemon v0.4)</text>
+
+  <!-- Header -->
+  <text x="28" y="74" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="17" font-weight="600">AegisMCP — Deterministic AI Agent Firewall Console</text>
+  <rect x="734" y="56" width="198" height="26" rx="13" fill="#122d1f" stroke="#2ea043" stroke-width="1"/>
+  <circle cx="750" cy="69" r="4" fill="#56d364"/>
+  <text x="762" y="73" fill="#56d364" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" font-weight="600">SHA-256 Chain Verified</text>
+
+  <!-- Stat Cards -->
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect x="28" y="96" width="214" height="70" rx="8" fill="#131a26" stroke="#233044"/>
+    <text x="44" y="118" fill="#8b949e" font-size="12">Audit Entries (O(1) Ledger)</text>
+    <text x="44" y="149" fill="#e6edf3" font-size="22" font-weight="700">1,428</text>
+
+    <rect x="258" y="96" width="214" height="70" rx="8" fill="#131a26" stroke="#233044"/>
+    <text x="274" y="118" fill="#8b949e" font-size="12">Blocked Attacks (DENY)</text>
+    <text x="274" y="149" fill="#ff7b72" font-size="22" font-weight="700">37</text>
+
+    <rect x="488" y="96" width="214" height="70" rx="8" fill="#131a26" stroke="#233044"/>
+    <text x="504" y="118" fill="#8b949e" font-size="12">Pending Human Approvals</text>
+    <text x="504" y="149" fill="#e3b341" font-size="22" font-weight="700">1</text>
+
+    <rect x="718" y="96" width="214" height="70" rx="8" fill="#131a26" stroke="#233044"/>
+    <text x="734" y="118" fill="#8b949e" font-size="12">Rust Daemon Eval Latency</text>
+    <text x="734" y="149" fill="#58a6ff" font-size="22" font-weight="700">0.02 ms</text>
+  </g>
+
+  <!-- Pending Human Approvals Panel -->
+  <rect x="28" y="182" width="904" height="106" rx="8" fill="#131a26" stroke="#233044"/>
+  <text x="44" y="206" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Pending Human Approvals (Hold-and-Resume Suspended Agent Call)</text>
+  <line x1="44" y1="218" x2="916" y2="218" stroke="#233044"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5" fill="#8b949e">
+    <text x="44" y="236">TICKET</text>
+    <text x="170" y="236">ENV / PROTO</text>
+    <text x="275" y="236">RULE</text>
+    <text x="455" y="236">STATEMENT (REDACTED)</text>
+    <text x="785" y="236">ACTION</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#e6edf3">
+    <text x="44" y="266" fill="#58a6ff">apv_9e97a77ae8</text>
+    <text x="170" y="266">test / sql</text>
+    <text x="275" y="266" fill="#e3b341">SQL_APPROVAL_REQ</text>
+    <text x="455" y="266">DELETE FROM billing_orders WHERE id = 888</text>
+  </g>
+  <rect x="785" y="249" width="64" height="25" rx="5" fill="#2ea043"/>
+  <text x="817" y="265" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5" font-weight="600">Approve</text>
+  <rect x="856" y="249" width="56" height="25" rx="5" fill="#da3633"/>
+  <text x="884" y="265" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5" font-weight="600">Reject</text>
+
+  <!-- Recent Tamper-Evident Audit Ledger Panel -->
+  <rect x="28" y="302" width="904" height="186" rx="8" fill="#131a26" stroke="#233044"/>
+  <text x="44" y="326" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14" font-weight="600">Recent Tamper-Evident Audit Ledger (~/.aegis-mcp/audit.jsonl)</text>
+  <line x1="44" y1="338" x2="916" y2="338" stroke="#233044"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="11.5" fill="#8b949e">
+    <text x="44" y="355">#</text>
+    <text x="90" y="355">ENV</text>
+    <text x="168" y="355">DECISION</text>
+    <text x="252" y="355">RULE ID</text>
+    <text x="445" y="355">INTERCEPTED STATEMENT</text>
+    <text x="832" y="355">SHA-256</text>
+  </g>
+
+  <!-- Row 1 -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#e6edf3">
+    <text x="44" y="382" fill="#8b949e">1428</text>
+    <text x="90" y="382">prod/sql</text>
+    <rect x="168" y="369" width="52" height="18" rx="9" fill="#34181b"/>
+    <text x="194" y="382" text-anchor="middle" fill="#ff7b72" font-weight="600">DENY</text>
+    <text x="252" y="382" fill="#ff7b72">SQL_PROD_READ_ONLY</text>
+    <text x="445" y="382">DROP TABLE users</text>
+    <text x="832" y="382" fill="#8b949e">9f81c2e4a1</text>
+
+    <!-- Row 2 -->
+    <text x="44" y="412" fill="#8b949e">1427</text>
+    <text x="90" y="412">test/sql</text>
+    <rect x="168" y="399" width="52" height="18" rx="9" fill="#34181b"/>
+    <text x="194" y="412" text-anchor="middle" fill="#ff7b72" font-weight="600">DENY</text>
+    <text x="252" y="412" fill="#ff7b72">SQL_TAUTOLOGY_WHERE</text>
+    <text x="445" y="412">DELETE FROM users WHERE id = 5 OR 1=1</text>
+    <text x="832" y="412" fill="#8b949e">4b20e917d3</text>
+
+    <!-- Row 3 -->
+    <text x="44" y="442" fill="#8b949e">1426</text>
+    <text x="90" y="442">test/mgo</text>
+    <rect x="168" y="429" width="52" height="18" rx="9" fill="#34181b"/>
+    <text x="194" y="442" text-anchor="middle" fill="#ff7b72" font-weight="600">DENY</text>
+    <text x="252" y="442" fill="#ff7b72">MONGO_EMPTY_FILTER</text>
+    <text x="445" y="442">db.getCollection("events").deleteMany({})</text>
+    <text x="832" y="442" fill="#8b949e">c71a83f05b</text>
+
+    <!-- Row 4 -->
+    <text x="44" y="472" fill="#8b949e">1425</text>
+    <text x="90" y="472">prod/sql</text>
+    <rect x="168" y="459" width="60" height="18" rx="9" fill="#122d1f"/>
+    <text x="198" y="472" text-anchor="middle" fill="#56d364" font-weight="600">ALLOW</text>
+    <text x="252" y="472" fill="#56d364">SQL_READ_ALLOW</text>
+    <text x="445" y="472">SELECT id, phone /* redacted 41***99 */ FROM users LIMIT 10</text>
+    <text x="832" y="472" fill="#8b949e">2c9a2aeaa8</text>
+  </g>
+</svg>

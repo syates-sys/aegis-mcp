@@ -12,6 +12,8 @@
 
 **AegisMCP** wraps any Model Context Protocol (MCP) database or cache server at the wire level—enforcing fail-closed guardrails over **SQL (MySQL / PostgreSQL)**, **MongoDB**, and **Redis** before tool calls ever reach infrastructure, and scrubbing secrets/PII before query payloads re-enter the LLM context window.
 
+![AegisMCP Zero-Trust Security Console](./assets/console-preview.svg)
+
 ```text
   AI Coding / Ops Agent (Claude Code · Cursor · Antigravity · Custom)
           │  MCP JSON-RPC (stdio / Streamable HTTP + Bearer RBAC)

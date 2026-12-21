@@ -12,6 +12,8 @@
 
 **AegisMCP** 在协议层透明包裹任意 Model Context Protocol (MCP) 数据库或缓存服务——在工具调用真正触达基础设施前，通过 **312 KB 零依赖原生 Rust 策略内核**对 **SQL（MySQL / PostgreSQL）**、**MongoDB** 和 **Redis** 强制执行确定性、默认拒绝（Fail-Closed）的安全护栏，并在查询结果回流到大模型上下文前自动完成敏感凭据与 PII 脱敏。
 
+![AegisMCP 零信任安全控制台预览](./assets/console-preview.svg)
+
 ```text
   AI 编程 / 运维 Agent（Claude Code · Cursor · Antigravity · 自研 Agent）
           │  MCP JSON-RPC（stdio / Streamable HTTP + Bearer RBAC）
