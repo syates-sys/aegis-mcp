@@ -3,6 +3,7 @@
 [![CI](https://img.shields.io/badge/build-passing-brightgreen)](#quick-start)
 [![Kernel](https://img.shields.io/badge/policy_kernel-Rust_312KB-orange)](#3-swapping-in-a-formally-verified-kernel-verus--rattle)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-blue)](./package.json)
+[![npm](https://img.shields.io/npm/v/%40syates-sys%2Faegis-mcp?color=cb3837)](https://www.npmjs.com/package/@syates-sys/aegis-mcp)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](./LICENSE)
 [![AegisMCP MCP server](https://glama.ai/mcp/servers/syates-sys/aegis-mcp/badges/score.svg)](https://glama.ai/mcp/servers/syates-sys/aegis-mcp)
 
@@ -61,10 +62,10 @@ Ships with **prebuilt native Rust policy kernels** for **macOS (Apple Silicon & 
 
 ```bash
 # 1. Generate starter aegis.yaml + ready-to-paste Cursor / Claude Code / Antigravity config
-npx -y aegis-mcp init --preset postgres --env prod
+npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
 
 # 2. Verify native Rust daemon latency (~0.02ms/op), policy rules, and SHA-256 audit chain
-npx -y aegis-mcp doctor
+npx -y @syates-sys/aegis-mcp doctor
 ```
 
 ### 1. Wrap Any MCP Server in One Line (Claude Code / Cursor / Antigravity)
@@ -76,7 +77,7 @@ npx -y aegis-mcp doctor
       "command": "npx",
       "args": [
         "-y",
-        "aegis-mcp",
+        "@syates-sys/aegis-mcp",
         "proxy",
         "--default-env", "prod",
         "--downstream-framing", "auto",

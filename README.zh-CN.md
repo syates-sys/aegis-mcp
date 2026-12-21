@@ -3,6 +3,7 @@
 [![CI](https://img.shields.io/badge/build-passing-brightgreen)](#快速上手)
 [![Kernel](https://img.shields.io/badge/policy_kernel-Rust_312KB-orange)](#3-替换形式化验证内核verus--rattle)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-blue)](./package.json)
+[![npm](https://img.shields.io/npm/v/%40syates-sys%2Faegis-mcp?color=cb3837)](https://www.npmjs.com/package/@syates-sys/aegis-mcp)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](./LICENSE)
 [![AegisMCP MCP server](https://glama.ai/mcp/servers/syates-sys/aegis-mcp/badges/score.svg)](https://glama.ai/mcp/servers/syates-sys/aegis-mcp)
 
@@ -61,15 +62,15 @@
 
 ```bash
 # 1. 一键生成 aegis.yaml 策略文件并打印可直接粘贴到 Cursor / Claude Code / Antigravity 的配置片段
-npx -y aegis-mcp init --preset postgres --env prod
+npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
 
 # 2. 运行环境与安全自检（实测常驻 Rust 内核微秒级延迟、策略合法性与审计哈希链完整性）
-npx -y aegis-mcp doctor
+npx -y @syates-sys/aegis-mcp doctor
 ```
 
 ### 1. 一行配置包裹任意 MCP 服务（Claude Code / Cursor / Antigravity）
 
-无需修改原有数据库 MCP 服务端代码，直接在其外层套入 `npx -y aegis-mcp proxy`：
+无需修改原有数据库 MCP 服务端代码，直接在其外层套入 `npx -y @syates-sys/aegis-mcp proxy`：
 
 ```json
 {
@@ -78,7 +79,7 @@ npx -y aegis-mcp doctor
       "command": "npx",
       "args": [
         "-y",
-        "aegis-mcp",
+        "@syates-sys/aegis-mcp",
         "proxy",
         "--default-env", "prod",
         "--downstream-framing", "auto",

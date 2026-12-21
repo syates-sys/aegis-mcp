@@ -201,7 +201,7 @@ async function main(): Promise<void> {
       mcpServers: {
         [`${preset}-${envTarget}-protected`]: useLocalBin
           ? { command: process.execPath, args: [CLI_ABS_PATH, ...sharedTailArgs] }
-          : { command: "npx", args: ["-y", "aegis-mcp", ...sharedTailArgs] },
+          : { command: "npx", args: ["-y", "@syates-sys/aegis-mcp", ...sharedTailArgs] },
       },
     };
 
