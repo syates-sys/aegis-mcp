@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import os from "node:os";
 import path from "node:path";
 import { ApprovalManager } from "../approval/manager.js";
@@ -8,7 +9,7 @@ import type { FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-const SERVER_VERSION = "0.5.0";
+const SERVER_VERSION = "0.5.1";
 
 const TOOLS = [
   {

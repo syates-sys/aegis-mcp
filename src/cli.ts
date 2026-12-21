@@ -112,7 +112,15 @@ function renderStarterPolicyYaml(defaultEnv: string, defaultProto: FirewallProto
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
+  if (args.length === 0) {
+    if (!process.stdin.isTTY) {
+      startMcpStdioServer();
+      return;
+    }
+    console.log(usage());
+    return;
+  }
+  if (args[0] === "-h" || args[0] === "--help") {
     console.log(usage());
     return;
   }
