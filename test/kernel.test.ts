@@ -1120,3 +1120,63 @@ process.stdin.on("data", (c) => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("ApprovalManager delivers signed Lark/Feishu interactive webhook card with redacted statement", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-lark-"));
+  const approvalsFile = path.join(tmpDir, "approvals.json");
+  const received: Array<Record<string, unknown>> = [];
+
+  const mockHook = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"code":0}');
+    });
+  });
+
+  await new Promise<void>((resolve) => mockHook.listen(0, "127.0.0.1", () => resolve()));
+  const addr = mockHook.address();
+  assert.ok(addr && typeof addr === "object");
+
+  const prevUrl = process.env.AEGIS_FEISHU_WEBHOOK;
+  const prevSecret = process.env.AEGIS_FEISHU_SIGN_SECRET;
+  process.env.AEGIS_FEISHU_WEBHOOK = `http://127.0.0.1:${addr.port}/hook`;
+  process.env.AEGIS_FEISHU_SIGN_SECRET = "test-lark-secret";
+
+  try {
+    const mgr = new ApprovalManager(approvalsFile);
+    const ticket = mgr.createTicket({
+      actor: "sean",
+      env: "test",
+      protocol: "sql",
+      statement: "DELETE FROM billing_orders WHERE password = 'LeakedPassword99'",
+      ruleId: "SQL_APPROVAL_REQUIRED",
+      reason: "Matched approval pattern",
+    });
+
+    for (let i = 0; i < 20 && received.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(received.length, 1);
+    const body = received[0] as {
+      msg_type: string;
+      timestamp: string;
+      sign: string;
+      card: { header: { title: { content: string } }; elements: Array<{ content: string }> };
+    };
+    assert.equal(body.msg_type, "interactive");
+    assert.ok(body.timestamp && body.sign, "Expected HMAC signature fields when secret is set");
+    assert.match(body.card.header.title.content, /Approval Required \(TEST\)/);
+    assert.match(body.card.elements[0].content, new RegExp(ticket.id));
+    assert.ok(!body.card.elements[0].content.includes("LeakedPassword99"), "Webhook card must not leak raw password");
+  } finally {
+    if (prevUrl === undefined) delete process.env.AEGIS_FEISHU_WEBHOOK;
+    else process.env.AEGIS_FEISHU_WEBHOOK = prevUrl;
+    if (prevSecret === undefined) delete process.env.AEGIS_FEISHU_SIGN_SECRET;
+    else process.env.AEGIS_FEISHU_SIGN_SECRET = prevSecret;
+    await new Promise<void>((resolve) => mockHook.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

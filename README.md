@@ -42,7 +42,7 @@
 3. **Hot-Reload Policy-as-Code (`policy.example.yaml` / `.json`)**
    - Zero-dependency strict YAML parser (rejects `!tag` deserialization and `&`/`*` alias expansion) with ReDoS-safe regex validation and fail-safe `mtime` hot-reload.
 4. **Cryptographic Single-Use Approvals & Hold-and-Resume Console (`aegis dashboard`)**
-   - High-risk operations mint short-lived tickets (`apv_...`) bound to `SHA-256(env|protocol|statement)` with Slack (`AEGIS_SLACK_WEBHOOK`) and generic webhook (`AEGIS_WEBHOOK_URL`) alerts.
+   - High-risk operations mint short-lived tickets (`apv_...`) bound to `SHA-256(env|protocol|statement)` with **Lark / Feishu** (`AEGIS_LARK_WEBHOOK` / `AEGIS_FEISHU_WEBHOOK`, optional HMAC signing via `AEGIS_LARK_SIGN_SECRET` / `AEGIS_FEISHU_SIGN_SECRET`), **Slack** (`AEGIS_SLACK_WEBHOOK`), and generic webhook (`AEGIS_WEBHOOK_URL`) alerts.
    - Dark-mode local Web Console (`127.0.0.1:17890`) hardened against DNS rebinding, CSRF, and Stored XSS; approve in browser to resume suspended agent tool calls seamlessly (`--hold-approvals`).
 5. **Multi-Tenant Streamable HTTP Zero-Trust Gateway (`aegis gateway`)**
    - Centralizes database credentials away from developer workstations with `Bearer` (`sha256:<hex>`) authentication, RBAC roles (`sre_admin`, `qa_engineer`, `readonly_observer`), and sliding-window mutation circuit breakers (`maxMutationsPerMinute`).

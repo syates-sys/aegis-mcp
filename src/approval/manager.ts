@@ -31,7 +31,7 @@ export function hashApprovalBinding(env: string, protocol: string, statement: st
 }
 
 /**
- * Single-use, statement-bound approval store with optional Slack / generic webhook notifications.
+ * Single-use, statement-bound approval store with optional Lark/Feishu, Slack, and generic webhook notifications.
  * An approved ticket is cryptographically bound to (env, protocol, exact statement) and can only be consumed once.
  */
 export class ApprovalManager {
@@ -209,9 +209,50 @@ export class ApprovalManager {
   }
 
   private async notifyWebhooks(ticket: ApprovalTicket): Promise<void> {
+    const larkUrl = process.env.AEGIS_LARK_WEBHOOK || process.env.AEGIS_FEISHU_WEBHOOK;
+    const larkSecret = process.env.AEGIS_LARK_SIGN_SECRET || process.env.AEGIS_FEISHU_SIGN_SECRET;
     const webhookUrl = process.env.AEGIS_WEBHOOK_URL;
     const slackUrl = process.env.AEGIS_SLACK_WEBHOOK;
-    if (!webhookUrl && !slackUrl) return;
+    if (!larkUrl && !webhookUrl && !slackUrl) return;
+
+    if (larkUrl) {
+      const cardPayload: Record<string, unknown> = {
+        msg_type: "interactive",
+        card: {
+          header: {
+            title: { tag: "plain_text", content: `[AegisMCP] Approval Required (${ticket.env.toUpperCase()})` },
+            template: "orange",
+          },
+          elements: [
+            {
+              tag: "markdown",
+              content: [
+                `**Ticket ID**: \`${ticket.id}\``,
+                `**Actor**: \`${ticket.actor}\` | **Env**: \`${ticket.env}\` | **Protocol**: \`${ticket.protocol}\``,
+                `**Rule**: \`${ticket.ruleId}\` (${ticket.reason})`,
+                `**Statement**:\n\`\`\`\n${ticket.statement}\n\`\`\``,
+                `**Approve Command**: \`aegis approve ${ticket.id} --by <approver>\``,
+              ].join("\n"),
+            },
+          ],
+        },
+      };
+      if (larkSecret) {
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const sign = crypto
+          .createHmac("sha256", `${timestamp}\n${larkSecret}`)
+          .update("")
+          .digest("base64");
+        cardPayload.timestamp = timestamp;
+        cardPayload.sign = sign;
+      }
+      await fetch(larkUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cardPayload),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
 
     if (webhookUrl) {
       const payload = {

@@ -42,7 +42,7 @@
 3. **热更新 Policy-as-Code（`policy.example.yaml` / `.json`）**
    - 零依赖严格 YAML 解析器（拒绝 `!tag` 反序列化与 `&`/`*` 别名炸弹），内置 ReDoS 灾难性回溯正则校验，支持 `mtime` 自动热加载与 **Fail-Safe 故障保底**（配置文件写错时保留上一版有效策略）。
 4. **单次加密绑定审批与挂起恢复控制台（`aegis dashboard`）**
-   - 命中高危规则时自动签发短时效审批单（`apv_...`），与 `SHA-256(env|protocol|statement)` 强绑定（防重放、防篡改语句），支持 Slack（`AEGIS_SLACK_WEBHOOK`）与通用 Webhook（`AEGIS_WEBHOOK_URL`）实时推送告警。
+   - 命中高危规则时自动签发短时效审批单（`apv_...`），与 `SHA-256(env|protocol|statement)` 强绑定（防重放、防篡改语句），支持**飞书 / Lark 交互式告警卡片**（`AEGIS_FEISHU_WEBHOOK` / `AEGIS_LARK_WEBHOOK`，可选 `AEGIS_FEISHU_SIGN_SECRET` 签名校验）、**Slack**（`AEGIS_SLACK_WEBHOOK`）与通用 Webhook（`AEGIS_WEBHOOK_URL`）实时推送告警。
    - 内置零依赖深色模式本地安全控制台（`127.0.0.1:17890`），防护 DNS 重绑定、CSRF 与存储型 XSS；开启 `--hold-approvals` 后，运维在浏览器点击 **Approve** 即可无感恢复挂起的 AI Agent 调用。
 5. **多租户 Streamable HTTP 零信任网关与 RBAC（`aegis gateway`）**
    - 将下游数据库 MCP 服务集中托管在服务端，实现研发本机**零数据库明文凭据落地**；支持 `Bearer`（含 `sha256:<hex>` 摘要）鉴权、RBAC 角色权限（`sre_admin` / `qa_engineer` / `readonly_observer`）以及 60 秒滑动窗口写操作熔断（`maxMutationsPerMinute`）。
