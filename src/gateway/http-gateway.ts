@@ -1,12 +1,14 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessByStdio, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { ApprovalManager } from "../approval/manager.js";
 import { AuditLedger } from "../audit/ledger.js";
-import { evaluateWithKernel } from "../kernel/bridge.js";
+import { evaluateWithKernelAsync } from "../kernel/bridge.js";
+import { extractMcpToolStatements } from "../mcp/extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "../mcp/framing.js";
 import { type DownstreamFraming } from "../mcp/proxy.js";
 import { PolicyStore } from "../policy/loader.js";
@@ -65,65 +67,11 @@ function readRawBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-function extractGatewayCheckItems(args: Record<string, unknown>):
-  | { ok: true; items: Array<{ env: string; protocol: FirewallProtocol; statement: string; db?: string }>; touchedEnvs: string[] }
-  | { ok: false; ruleId: string; reason: string } {
-  const isMeta = (a: Record<string, unknown>) => {
-    const eng = String(a.engine ?? "").trim().toLowerCase();
-    const src = String(a.source ?? "").trim().toLowerCase();
-    return eng === "schema" || eng === "slowlog" || a.warm === true || a.tables !== undefined || a.collections !== undefined || src === "sls" || src === "test_log";
-  };
-  const single = (a: Record<string, unknown>) => {
-    const src = String(a.source ?? "").trim().toLowerCase();
-    const rawCmd = a.command ?? a.cmd;
-    if (src === "test_redis" || rawCmd !== undefined) {
-      const cmd = Array.isArray(rawCmd) ? rawCmd.join(" ") : String(rawCmd ?? a.query ?? "");
-      if (!cmd.trim()) return null;
-      return { env: String(a.env ?? (src === "test_redis" ? "test" : "")), protocol: "redis" as const, statement: cmd, db: a.db ? String(a.db) : undefined };
-    }
-    const rawQ = String(a.query ?? a.sql ?? a.statement ?? a.q ?? a.script ?? a.code ?? "").trim();
-    if (!rawQ) return null;
-    const isMongo = String(a.engine ?? "").trim().toLowerCase() === "mongo" || /^(?:show\s+collections\b|db\s*[.[])/i.test(rawQ);
-    return { env: String(a.env ?? ""), protocol: (isMongo ? "mongo" : "sql") as FirewallProtocol, statement: rawQ, db: a.db ? String(a.db) : undefined };
-  };
-
-  const items: Array<{ env: string; protocol: FirewallProtocol; statement: string; db?: string }> = [];
-  const envs = new Set<string>();
-  if (typeof args.env === "string" && args.env.trim()) envs.add(args.env.trim().toLowerCase());
-
-  const top = single(args);
-  if (top) {
-    items.push(top);
-    if (top.env.trim()) envs.add(top.env.trim().toLowerCase());
-  }
-  if (args.queries !== undefined) {
-    if (!Array.isArray(args.queries) || args.queries.length === 0) {
-      return { ok: false, ruleId: "PROXY_MALFORMED_BATCH", reason: '"queries" must be a non-empty array' };
-    }
-    const inherited: Record<string, unknown> = {};
-    for (const k of ["env", "source", "engine", "db"]) if (args[k] !== undefined) inherited[k] = args[k];
-    for (let i = 0; i < args.queries.length; i++) {
-      const q = args.queries[i];
-      if (!q || typeof q !== "object" || Array.isArray(q)) {
-        return { ok: false, ruleId: "PROXY_MALFORMED_BATCH_ITEM", reason: `queries[${i}] must be an object` };
-      }
-      const merged = { ...inherited, ...(q as Record<string, unknown>) };
-      const one = single(merged);
-      if (one) {
-        items.push(one);
-        if (one.env.trim()) envs.add(one.env.trim().toLowerCase());
-      } else if (!isMeta(merged)) {
-        return { ok: false, ruleId: "PROXY_UNRECOGNIZED_BATCH_ITEM", reason: `queries[${i}] missing recognizable statement` };
-      }
-    }
-  }
-  return { ok: true, items, touchedEnvs: Array.from(envs) };
-}
-
 /**
  * Multi-tenant Streamable HTTP Zero-Trust MCP Gateway (`POST /mcp`).
  * - Credentials stay strictly on the gateway host (zero credentials on developer laptops).
  * - Authenticates Bearer tokens -> maps to `{ actor, role }` for RBAC enforcement.
+ * - Uses persistent async Rust kernel daemon + self-healing downstream process supervisor.
  * - Remaps JSON-RPC `id`s per in-flight HTTP call (`gw_1`, `gw_2`, ...) to prevent cross-tenant ID collisions.
  */
 export function startHttpMcpGateway(opts: {
@@ -140,6 +88,9 @@ export function startHttpMcpGateway(opts: {
   holdApprovals?: boolean;
   holdTimeoutSec?: number;
   requestTimeoutMs?: number;
+  defaultEnv?: string;
+  defaultProtocol?: FirewallProtocol;
+  strictTools?: boolean;
 }): Promise<{ server: http.Server; port: number; close: () => Promise<void> }> {
   if (!opts.clients || opts.clients.length === 0) {
     throw new Error("HTTP MCP Gateway requires at least one configured client token (fail-closed)");
@@ -154,12 +105,14 @@ export function startHttpMcpGateway(opts: {
   const ledger = new AuditLedger(opts.auditPath || process.env.AEGIS_AUDIT_PATH || path.join(baseDir, "audit.jsonl"));
   const approvals = new ApprovalManager(opts.approvalsPath || process.env.AEGIS_APPROVALS_PATH || path.join(baseDir, "approvals.json"));
 
-  const child = spawn(opts.downstreamCmd, opts.downstreamArgs, {
-    stdio: ["pipe", "pipe", "inherit"],
-    env: process.env,
-  });
-
   let seq = 0;
+  let closing = false;
+  let respawnCount = 0;
+  let consecutiveCrashes = 0;
+  let respawnTimer: NodeJS.Timeout | null = null;
+  let child: ChildProcessByStdio<Writable, Readable, null> | null = null;
+  let cachedInitMsg: Record<string, unknown> | null = null;
+
   const inflight = new Map<
     string,
     {
@@ -171,7 +124,20 @@ export function startHttpMcpGateway(opts: {
     }
   >();
 
-  const childFramer = new JsonRpcStreamFramer((rawJson) => {
+  const drainInflightWithError = (errMsg: string) => {
+    for (const entry of inflight.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve({
+        jsonrpc: "2.0",
+        id: entry.originalId,
+        error: { code: -32000, message: errMsg },
+      });
+    }
+    inflight.clear();
+  };
+
+  const handleDownstreamFrame = (rawJson: string) => {
+    consecutiveCrashes = 0;
     let resp: Record<string, unknown>;
     try {
       resp = JSON.parse(rawJson) as Record<string, unknown>;
@@ -207,32 +173,57 @@ export function startHttpMcpGateway(opts: {
     }
     resp.id = entry.originalId;
     entry.resolve(resp);
-  });
+  };
 
-  child.stdout.on("data", (c: Buffer) => childFramer.push(c));
-  child.stdout.on("end", () => childFramer.end());
-  child.on("error", (err) => {
-    for (const entry of inflight.values()) {
-      clearTimeout(entry.timer);
-      entry.resolve({
-        jsonrpc: "2.0",
-        id: entry.originalId,
-        error: { code: -32000, message: `[AEGIS-DOWNSTREAM-ERROR] ${err.message}` },
-      });
+  const ensureDownstream = (): ChildProcessByStdio<Writable, Readable, null> => {
+    if (child && child.exitCode === null && !child.killed) {
+      return child;
     }
-    inflight.clear();
-  });
-  child.on("close", () => {
-    for (const entry of inflight.values()) {
-      clearTimeout(entry.timer);
-      entry.resolve({
-        jsonrpc: "2.0",
-        id: entry.originalId,
-        error: { code: -32000, message: "[AEGIS-DOWNSTREAM-CLOSED] Downstream MCP server exited unexpectedly" },
-      });
+    if (respawnTimer) {
+      clearTimeout(respawnTimer);
+      respawnTimer = null;
     }
-    inflight.clear();
-  });
+    const proc = spawn(opts.downstreamCmd, opts.downstreamArgs, {
+      stdio: ["pipe", "pipe", "inherit"],
+      env: process.env,
+    });
+    child = proc;
+
+    const framer = new JsonRpcStreamFramer(handleDownstreamFrame);
+    proc.stdout.on("data", (c: Buffer) => framer.push(c));
+    proc.stdout.on("end", () => framer.end());
+    proc.on("error", (err) => {
+      if (child === proc) child = null;
+      drainInflightWithError(`[AEGIS-DOWNSTREAM-ERROR] ${err.message}`);
+    });
+    proc.on("close", () => {
+      if (child === proc) child = null;
+      framer.end();
+      drainInflightWithError("[AEGIS-DOWNSTREAM-CLOSED] Downstream MCP server exited unexpectedly (supervisor will auto-respawn)");
+      if (!closing) {
+        consecutiveCrashes++;
+        const backoffMs = Math.min(2000, 80 * 2 ** Math.min(4, consecutiveCrashes - 1));
+        respawnTimer = setTimeout(() => {
+          respawnTimer = null;
+          if (!closing && (!child || child.exitCode !== null)) {
+            respawnCount++;
+            const fresh = ensureDownstream();
+            if (cachedInitMsg) {
+              try {
+                fresh.stdin.write(encodeJsonRpcFrame({ ...cachedInitMsg, id: "gw_reinit" }, useCL));
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }, backoffMs);
+        respawnTimer.unref?.();
+      }
+    });
+    return proc;
+  };
+
+  ensureDownstream();
 
   const forwardDownstream = (
     msg: Record<string, unknown>,
@@ -241,6 +232,24 @@ export function startHttpMcpGateway(opts: {
     requireReadAfterWrite: boolean,
   ): Promise<Record<string, unknown>> =>
     new Promise((resolve) => {
+      let proc: ChildProcessByStdio<Writable, Readable, null>;
+      try {
+        const wasDead = !child || child.exitCode !== null || child.killed;
+        proc = ensureDownstream();
+        if (wasDead) {
+          respawnCount++;
+          if (cachedInitMsg && msg.method !== "initialize") {
+            proc.stdin.write(encodeJsonRpcFrame({ ...cachedInitMsg, id: "gw_reinit" }, useCL));
+          }
+        }
+      } catch (err) {
+        resolve({
+          jsonrpc: "2.0",
+          id: originalId,
+          error: { code: -32000, message: `[AEGIS-DOWNSTREAM-SPAWN-FAILED] ${err instanceof Error ? err.message : String(err)}` },
+        });
+        return;
+      }
       const gwId = `gw_${++seq}_${crypto.randomBytes(3).toString("hex")}`;
       const timer = setTimeout(() => {
         if (inflight.delete(gwId)) {
@@ -253,7 +262,7 @@ export function startHttpMcpGateway(opts: {
       }, reqTimeoutMs);
       timer.unref?.();
       inflight.set(gwId, { originalId, envs, requireReadAfterWrite, timer, resolve });
-      child.stdin.write(encodeJsonRpcFrame({ ...msg, id: gwId }, useCL));
+      proc.stdin.write(encodeJsonRpcFrame({ ...msg, id: gwId }, useCL));
     });
 
   const server = http.createServer(async (req, res) => {
@@ -264,7 +273,14 @@ export function startHttpMcpGateway(opts: {
 
     if (req.method === "GET" && pathname === "/healthz") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, downstreamAlive: child.exitCode === null }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          downstreamAlive: Boolean(child && child.exitCode === null && !child.killed),
+          downstreamPid: child?.pid ?? null,
+          respawnCount,
+        }),
+      );
       return;
     }
 
@@ -313,13 +329,16 @@ export function startHttpMcpGateway(opts: {
         );
         return;
       }
-      child.stdin.write(encodeJsonRpcFrame(msg, useCL));
+      ensureDownstream().stdin.write(encodeJsonRpcFrame(msg, useCL));
       res.writeHead(202);
       res.end();
       return;
     }
 
     const originalId = msg.id as string | number;
+    if (methodStr === "initialize") {
+      cachedInitMsg = msg;
+    }
 
     if (methodStr === "tools/call") {
       if (!msg.params || typeof msg.params !== "object" || Array.isArray(msg.params)) {
@@ -351,7 +370,13 @@ export function startHttpMcpGateway(opts: {
       const approvalId = typeof args._aegisApprovalId === "string" ? args._aegisApprovalId.trim() : undefined;
       delete args._aegisApprovalId;
 
-      const extraction = extractGatewayCheckItems(args);
+      const toolName = String(paramsObj.name ?? "tool");
+      const extraction = extractMcpToolStatements(args, policy, {
+        toolName,
+        defaultEnv: opts.defaultEnv,
+        defaultProtocol: opts.defaultProtocol,
+        strictTools: opts.strictTools,
+      });
       if (!extraction.ok) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -389,7 +414,7 @@ export function startHttpMcpGateway(opts: {
 
       for (const item of extraction.items) {
         const t0 = Date.now();
-        const decision = evaluateWithKernel(
+        const decision = await evaluateWithKernelAsync(
           {
             env: item.env,
             protocol: item.protocol,
@@ -532,13 +557,19 @@ export function startHttpMcpGateway(opts: {
   });
 
   const close = async () => {
+    closing = true;
+    if (respawnTimer) {
+      clearTimeout(respawnTimer);
+      respawnTimer = null;
+    }
     for (const entry of inflight.values()) clearTimeout(entry.timer);
     inflight.clear();
     await approvals.flushWebhooks();
     await new Promise<void>((r) => server.close(() => r()));
     try {
-      child.stdin.end();
-      child.kill("SIGTERM");
+      child?.stdin.end();
+      child?.kill("SIGTERM");
+      child?.unref();
     } catch {
       // ignore
     }

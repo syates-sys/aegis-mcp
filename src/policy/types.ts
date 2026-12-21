@@ -20,6 +20,8 @@ export interface EnvironmentPolicy {
   /** Optional sliding-window cap on mutations per 60s before circuit-breaking into REQUIRE_APPROVAL. */
   maxMutationsPerMinute?: number;
   requireWhereOnSqlMutation?: boolean;
+  /** Block tautological WHERE clauses on UPDATE/DELETE such as `WHERE 1=1`, `WHERE true`, or `OR 1=1` (default true). */
+  blockTautologyWhere?: boolean;
   blockDdl?: boolean;
   requireReadAfterWrite?: boolean;
   requireNonEmptyFilterOnMongoMany?: boolean;
@@ -28,9 +30,21 @@ export interface EnvironmentPolicy {
   requireApprovalPatterns?: string[];
 }
 
+export type UnknownToolPolicy = "passthrough" | "allow_readonly" | "deny";
+
 export interface FirewallPolicy {
   version: string;
   policyName: string;
+  /** Optional fallback environment when wrapping community MCP servers whose tool arguments omit `env` (e.g. 'prod'). */
+  defaultEnv?: string;
+  /** Optional fallback protocol when wrapping single-engine MCP servers ('sql' | 'mongo' | 'redis'). */
+  defaultProtocol?: FirewallProtocol;
+  /** Policy for tools/call invocations that carry no recognizable statement (default 'allow_readonly'; 'deny' for strict fail-closed). */
+  unknownToolPolicy?: UnknownToolPolicy;
+  /** Tool names explicitly allowed to pass through without a statement even when unknownToolPolicy is 'deny' (e.g. ['list_tables', 'describe_table']). */
+  passthroughTools?: string[];
+  /** Custom argument field names to inspect as raw statements in addition to query/sql/statement/cmd. */
+  statementFields?: string[];
   environments: Record<string, EnvironmentPolicy>;
   /** Optional RBAC role definitions keyed by role name. */
   roles?: Record<string, RolePolicy>;

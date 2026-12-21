@@ -3,10 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { ApprovalManager } from "../approval/manager.js";
 import { AuditLedger } from "../audit/ledger.js";
-import { evaluateWithKernel } from "../kernel/bridge.js";
+import { evaluateWithKernelAsync } from "../kernel/bridge.js";
 import { PolicyStore } from "../policy/loader.js";
 import type { FirewallProtocol } from "../policy/types.js";
 import { redactStructuredText } from "../security/redactor.js";
+import { extractMcpToolStatements } from "./extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
 export type DownstreamFraming = "auto" | "newline" | "content-length";
@@ -20,116 +21,10 @@ interface JsonRpcMessage {
   error?: Record<string, unknown>;
 }
 
-interface ExtractedCheckItem {
-  env: string;
-  protocol: FirewallProtocol;
-  statement: string;
-  db?: string;
-}
-
-type ExtractionOutcome =
-  | { ok: true; items: ExtractedCheckItem[]; touchedEnvs: string[] }
-  | { ok: false; ruleId: string; reason: string };
-
-function isExplicitMetadataOnlyCall(args: Record<string, unknown>): boolean {
-  const engine = String(args.engine ?? "").trim().toLowerCase();
-  const source = String(args.source ?? "").trim().toLowerCase();
-  if (engine === "schema" || engine === "slowlog") return true;
-  if (args.warm === true || args.tables !== undefined || args.collections !== undefined) return true;
-  if (source === "sls" || source === "test_log") return true;
-  return false;
-}
-
-function inferSingleItem(args: Record<string, unknown>): ExtractedCheckItem | null {
-  const source = String(args.source ?? "").trim().toLowerCase();
-  const rawCmd = args.command ?? args.cmd;
-  if (source === "test_redis" || rawCmd !== undefined) {
-    const cmd = Array.isArray(rawCmd) ? rawCmd.join(" ") : String(rawCmd ?? args.query ?? "");
-    if (!cmd.trim()) return null;
-    return {
-      env: String(args.env ?? (source === "test_redis" ? "test" : "")),
-      protocol: "redis",
-      statement: cmd,
-      db: args.db ? String(args.db) : undefined,
-    };
-  }
-  const rawQuery = String(args.query ?? args.sql ?? args.statement ?? args.q ?? args.script ?? args.code ?? "").trim();
-  if (!rawQuery) return null;
-  const engine = String(args.engine ?? "").trim().toLowerCase();
-  const isMongo = engine === "mongo" || /^(?:show\s+collections\b|db\s*[.[])/i.test(rawQuery);
-  return {
-    env: String(args.env ?? ""),
-    protocol: isMongo ? "mongo" : "sql",
-    statement: rawQuery,
-    db: args.db ? String(args.db) : undefined,
-  };
-}
-
-/**
- * Zero-Trust statement extraction:
- * - Inspects BOTH top-level statement keys AND every entry in `queries: [...]` (prevents hybrid `{ query: "DELETE ...", queries: ["dummy"] }` bypass!).
- * - Fails CLOSED if `queries` is present but empty, contains non-objects, or contains unparseable entries without explicit metadata flags.
- */
-function extractCheckItems(args: Record<string, unknown>): ExtractionOutcome {
-  const items: ExtractedCheckItem[] = [];
-  const touchedEnvs = new Set<string>();
-  if (typeof args.env === "string" && args.env.trim()) {
-    touchedEnvs.add(args.env.trim().toLowerCase());
-  }
-
-  // Always check top-level statement even if `queries` is ALSO supplied!
-  const topSingle = inferSingleItem(args);
-  if (topSingle) {
-    items.push(topSingle);
-    if (topSingle.env.trim()) touchedEnvs.add(topSingle.env.trim().toLowerCase());
-  }
-
-  if (args.queries !== undefined) {
-    if (!Array.isArray(args.queries) || args.queries.length === 0) {
-      return {
-        ok: false,
-        ruleId: "PROXY_MALFORMED_BATCH",
-        reason: '"queries" parameter must be a non-empty array of query objects (fail-closed)',
-      };
-    }
-    const inherited: Record<string, unknown> = {};
-    for (const k of ["env", "source", "engine", "db"]) {
-      if (args[k] !== undefined) inherited[k] = args[k];
-    }
-    for (let i = 0; i < args.queries.length; i++) {
-      const q = args.queries[i];
-      if (!q || typeof q !== "object" || Array.isArray(q)) {
-        return {
-          ok: false,
-          ruleId: "PROXY_MALFORMED_BATCH_ITEM",
-          reason: `queries[${i}] must be a JSON object (fail-closed)`,
-        };
-      }
-      const merged = { ...inherited, ...(q as Record<string, unknown>) };
-      if (typeof merged.env === "string" && merged.env.trim()) {
-        touchedEnvs.add(merged.env.trim().toLowerCase());
-      }
-      const one = inferSingleItem(merged);
-      if (one) {
-        items.push(one);
-        if (one.env.trim()) touchedEnvs.add(one.env.trim().toLowerCase());
-      } else if (!isExplicitMetadataOnlyCall(merged)) {
-        return {
-          ok: false,
-          ruleId: "PROXY_UNRECOGNIZED_BATCH_ITEM",
-          reason: `queries[${i}] contains no recognizable statement or metadata mode (fail-closed)`,
-        };
-      }
-    }
-  }
-
-  return { ok: true, items, touchedEnvs: Array.from(touchedEnvs) };
-}
-
 /**
  * Transparent MCP Security Proxy (supports both newline JSON-RPC and Content-Length framing).
  * Wraps any downstream stdio MCP server:
- *   Agent <-> [AegisMCP Proxy + Rust/Rattle Kernel + Approval Engine] <-> Downstream MCP Server
+ *   Agent <-> [AegisMCP Proxy + Persistent Rust Kernel Daemon + Approval Engine] <-> Downstream MCP Server
  */
 export function startMcpSecurityProxy(opts: {
   downstreamCmd: string;
@@ -142,6 +37,9 @@ export function startMcpSecurityProxy(opts: {
   holdApprovals?: boolean;
   holdTimeoutSec?: number;
   role?: string;
+  defaultEnv?: string;
+  defaultProtocol?: FirewallProtocol;
+  strictTools?: boolean;
 }): void {
   const policyStore = new PolicyStore(opts.policyPath);
   const baseDir = path.join(os.homedir(), ".aegis-mcp");
@@ -364,7 +262,13 @@ export function startMcpSecurityProxy(opts: {
         delete args._aegisApprovalId;
       }
 
-      const extraction = extractCheckItems(args);
+      const toolName = String(msg.params.name ?? "tool");
+      const extraction = extractMcpToolStatements(args, policy, {
+        toolName,
+        defaultEnv: opts.defaultEnv,
+        defaultProtocol: opts.defaultProtocol,
+        strictTools: opts.strictTools,
+      });
       if (!extraction.ok) {
         sendToAgent(
           {
@@ -389,7 +293,7 @@ export function startMcpSecurityProxy(opts: {
 
         for (const extracted of items) {
           const t0 = Date.now();
-          const decision = evaluateWithKernel(
+          const decision = await evaluateWithKernelAsync(
             {
               env: extracted.env,
               protocol: extracted.protocol,

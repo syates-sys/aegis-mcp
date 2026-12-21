@@ -5,9 +5,9 @@ import { defaultMutationLimiter, type MutationRateLimiter } from "./rate-limiter
 const SQL_READ_LEADS = new Set(["SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH"]);
 const SQL_MUTATION_LEADS = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE"]);
 const SQL_FORBIDDEN_ADMIN_RE =
-  /\b(?:DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|RENAME|HANDLER|LOAD|SHUTDOWN)\b/i;
+  /\b(?:DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|RENAME|HANDLER|LOAD|SHUTDOWN|COPY|DO)\b/i;
 const SQL_FORBIDDEN_DML_RE =
-  /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|SET|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|RENAME|HANDLER|LOAD|SHUTDOWN)\b/i;
+  /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|SET|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|RENAME|HANDLER|LOAD|SHUTDOWN|COPY|DO)\b/i;
 const SQL_BAD_PATTERNS: Array<[RegExp, string, string]> = [
   [/\bINTO\s*(?:OUTFILE|DUMPFILE|@)/i, "SQL_FILE_OR_VAR_OUT", "INTO OUTFILE/DUMPFILE/@ is forbidden"],
   [/:=/, "SQL_SESSION_VAR", "Session variable assignment (:=) is forbidden"],
@@ -213,6 +213,59 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
   return { tables: [], multiTableAmbiguous: false };
 }
 
+function matchDollarQuote(s: string, start: number): { matched: false } | { matched: true; end: number | null } {
+  if (s[start] !== "$") return { matched: false };
+  const rest = s.slice(start);
+  const m = rest.match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
+  if (!m) return { matched: false };
+  const tag = m[0];
+  const closeIdx = s.indexOf(tag, start + tag.length);
+  return { matched: true, end: closeIdx === -1 ? null : closeIdx + tag.length };
+}
+
+function hasTautologyWhere(topLevel: string): boolean {
+  const m = topLevel.match(/\bWHERE\b([\s\S]*)$/i);
+  if (!m) return false;
+  let clause = m[1];
+  const tailMatch = clause.match(/\b(?:ORDER|LIMIT|RETURNING|OFFSET)\b/i);
+  if (tailMatch && tailMatch.index !== undefined) {
+    clause = clause.slice(0, tailMatch.index);
+  }
+  const trimmed = clause.trim();
+  if (!trimmed) return true;
+
+  const tokenRe = /''|\$[0-9]+|\?|[A-Za-z_][A-Za-z0-9_.]*|[0-9]+(?:\.[0-9]+)?|!=|<>|<=|>=|\S/g;
+  const rawTokens = trimmed.toUpperCase().match(tokenRe) ?? [];
+  const branches: string[][] = [[]];
+  for (const tok of rawTokens) {
+    if (tok === "OR") {
+      branches.push([]);
+    } else {
+      branches[branches.length - 1].push(tok);
+    }
+  }
+
+  const nonColWords = new Set(["TRUE", "FALSE", "NULL", "IS", "NOT", "AND", "BINARY", "UNKNOWN"]);
+  for (const br of branches) {
+    if (br.length === 0) continue;
+    if (br.includes("EXISTS")) continue;
+    const hasColOrParam = br.some((t) => {
+      if (t === "?" || t.startsWith("$")) return true;
+      return /^[A-Za-z_]/.test(t) && !nonColWords.has(t);
+    });
+    if (!hasColOrParam) {
+      const joined = br.join(" ");
+      if (joined !== "FALSE" && joined !== "0" && joined !== "1 = 0") {
+        return true;
+      }
+    }
+    if (br.length === 3 && br[1] === "=" && br[0] === br[2]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Pure, side-effect-free SQL lexical scanner.
  * Designed as the deterministic boundary that can later be swapped with a formally verified Rattle/Verus kernel.
@@ -251,6 +304,15 @@ function stripTrailingCommentsAndSemicolon(raw: string): string {
         i++;
       }
       lastCodeEnd = i; lastTokenIsSemi = false; continue;
+    }
+    if (ch === "$") {
+      const dq = matchDollarQuote(s, i);
+      if (dq.matched && dq.end !== null) {
+        i = dq.end;
+        lastCodeEnd = i;
+        lastTokenIsSemi = false;
+        continue;
+      }
     }
     if (ch === "-" && next === "-") {
       const third = i + 2 < n ? s[i + 2] : "";
@@ -345,6 +407,19 @@ function scanSql(
       stripped += ` \`${ident}\` `;
       keywordSafe += " _id_ ";
       continue;
+    }
+
+    if (ch === "$") {
+      const dq = matchDollarQuote(sql, i);
+      if (dq.matched) {
+        if (dq.end === null) {
+          return { ok: false, ruleId: "SQL_UNTERMINATED_DOLLAR_STR", reason: "Unterminated PostgreSQL dollar-quoted string" };
+        }
+        stripped += " '' ";
+        keywordSafe += " '' ";
+        i = dq.end;
+        continue;
+      }
     }
 
     if (ch === "-" && next === "-") {
@@ -514,6 +589,18 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
     !/\bWHERE\b/i.test(topLevel)
   ) {
     return deny(req, "SQL_MISSING_WHERE", `${lead} requires a top-level WHERE clause to prevent full-table modification`, envCfg);
+  }
+  if (
+    envCfg.blockTautologyWhere !== false &&
+    (lead === "UPDATE" || lead === "DELETE") &&
+    hasTautologyWhere(topLevel)
+  ) {
+    return deny(
+      req,
+      "SQL_TAUTOLOGY_WHERE",
+      `${lead} contains a tautological WHERE clause (e.g. WHERE 1=1 or OR true)`,
+      envCfg,
+    );
   }
   if (/\\['"]/.test(req.statement)) {
     const ansi = scanSql(req.statement, { noBackslashEscape: true, allowUnterminated: true });

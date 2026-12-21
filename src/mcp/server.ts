@@ -8,7 +8,7 @@ import type { FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-const SERVER_VERSION = "0.3.1";
+const SERVER_VERSION = "0.4.0";
 
 const TOOLS = [
   {

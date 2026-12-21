@@ -32,30 +32,36 @@
 ## Architecture & Guarantees
 
 1. **Defense-in-Depth Deterministic Policy Kernel (`kernel-rs/` + `src/kernel/`)**
-   - **Fail-Closed by Construction**: Missing or unknown `env`, malformed arguments, notification smuggling, or kernel faults always evaluate to `DENY`.
-   - **SQL (`MySQL` / `PostgreSQL`)**: `prod` enforces `strict_read_only` (blocks `;` multi-statements, `/*!` executable comments, `/*+` optimizer hints, locking reads, ANSI quote smuggling, dangerous server functions like `pg_read_file`, and system tables such as `` `mysql`.`user` ``). `test` permits guarded `INSERT`/`UPDATE`/`DELETE`/`REPLACE` while requiring a **top-level `WHERE` clause** (subquery `WHERE` cannot bypass), enforcing `allowedWriteTables` allowlists, and blocking DDL.
+   - **Persistent Async Rust `--daemon` Co-Process**: Zero `spawnSync` event-loop stalls (~0.02 ms/op streaming IPC with automatic crash respawn & fail-closed timeouts).
+   - **SQL (`MySQL` / `PostgreSQL`)**: `prod` enforces `strict_read_only` (blocks `;` multi-statements, `/*!` executable comments, `/*+` optimizer hints, PostgreSQL `$$...$$` / `$tag$...$tag$` dollar-quote smuggling, `DO $$...$$` / `COPY ... PROGRAM`, locking reads, ANSI quote smuggling, `pg_read_file`, and system tables like `` `mysql`.`user` `` / `pg_shadow`). `test` permits guarded DML while requiring a **top-level non-tautological `WHERE` clause** (blocks `WHERE 1=1`, `WHERE true`, `WHERE 'a'='a'`, `WHERE id = id`, and `OR 1=1` while preserving ORM `WHERE 1=1 AND id = 42`), enforcing `allowedWriteTables`, and blocking DDL.
    - **MongoDB**: `prod` is strictly read-only; `test` allows CRUD while blocking empty `{}` filters on `updateMany`/`deleteMany`, `.drop()`, `system.*` collections, `$where`/`$function`/`$accumulator`/`$out`/`$merge`, `\u0024` escape smuggling, and prototype pollution keys.
    - **Redis**: Permanently blocks `KEYS`, `FLUSHDB`, `FLUSHALL`, `EVAL`, `EVALSHA`, `SCRIPT`, `CONFIG`, `SHUTDOWN`, `REPLICAOF`, `MODULE`, `DEBUG`, and `\r\n` command pipelining; caps `SCAN COUNT` to `1..200`.
-2. **Transparent MCP Security Proxy (`aegis proxy`)**
-   - Dual-mode stdio framing (`--downstream-framing auto|newline|content-length`).
-   - Inspects batch `queries: [...]` payloads, blocks hybrid argument smuggling, masks sensitive fields (`password`, `token`, `secret`, `api_key`, `phone`, `ssn`, `credit_card`, DSN credentials), and injects `[VERIFY-REQUIRED]` after test mutations.
+2. **Universal MCP Proxy & Strict Unknown-Tool Guard (`aegis proxy`)**
+   - **Out-of-the-Box Community MCP Compatibility**: Pass `--default-env prod` (or `defaultEnv` in `aegis.yaml`) to wrap official servers (`@modelcontextprotocol/server-postgres`, `mcp-server-mysql`, `mongodb-mcp-server`, `@modelcontextprotocol/server-redis`) whose tool schemas omit `env`.
+   - **Structured ORM / KV / Mongo Tool Inspection**: Deterministically synthesizes and evaluates structured 3rd-party arguments (e.g. `{ table: "users", action: "delete", id: 1 }`, Mongo `delete-many`, Redis `set`/`delete`) and supports `--strict-tools` (`unknownToolPolicy: "deny"`) to block arbitrary unmapped tools fail-closed.
+   - **PII & Secret Redaction**: Scrubs `password`, `token`, `secret`, `api_key`, `phone`, `ssn`, `credit_card`, and DSN credentials across JSON, mixed text, and TSV tables before responses enter LLM context.
 3. **Hot-Reload Policy-as-Code (`policy.example.yaml` / `.json`)**
    - Zero-dependency strict YAML parser (rejects `!tag` deserialization and `&`/`*` alias expansion) with ReDoS-safe regex validation and fail-safe `mtime` hot-reload.
 4. **Cryptographic Single-Use Approvals & Hold-and-Resume Console (`aegis dashboard`)**
    - High-risk operations mint short-lived tickets (`apv_...`) bound to `SHA-256(env|protocol|statement)` with **Lark / Feishu** (`AEGIS_LARK_WEBHOOK` / `AEGIS_FEISHU_WEBHOOK`, optional HMAC signing via `AEGIS_LARK_SIGN_SECRET` / `AEGIS_FEISHU_SIGN_SECRET`), **Slack** (`AEGIS_SLACK_WEBHOOK`), and generic webhook (`AEGIS_WEBHOOK_URL`) alerts.
    - Dark-mode local Web Console (`127.0.0.1:17890`) hardened against DNS rebinding, CSRF, and Stored XSS; approve in browser to resume suspended agent tool calls seamlessly (`--hold-approvals`).
 5. **Multi-Tenant Streamable HTTP Zero-Trust Gateway (`aegis gateway`)**
-   - Centralizes database credentials away from developer workstations with `Bearer` (`sha256:<hex>`) authentication, RBAC roles (`sre_admin`, `qa_engineer`, `readonly_observer`), and sliding-window mutation circuit breakers (`maxMutationsPerMinute`).
-6. **Tamper-Evident Audit Ledger (`aegis audit --verify`)**
-   - Cross-process locked JSONL ledger (`~/.aegis-mcp/audit.jsonl`) linked via `prevHash -> entryHash` SHA-256 chains.
+   - Centralizes database credentials on the gateway host (keep local workstations free of DB credentials or host Shell access to DB networks), with **self-healing downstream process supervision** (auto-respawns crashed MCP children), `Bearer` (`sha256:<hex>`) authentication, RBAC roles, and mutation rate-limit circuit breakers.
+6. **O(1) Tamper-Evident Audit Ledger (`aegis audit --verify`)**
+   - Constant-time `O(1)` tail-seek append & UI polling over cross-process locked JSONL (`~/.aegis-mcp/audit.jsonl`) linked via `prevHash -> entryHash` SHA-256 chains.
 
 ---
 
-## Quick Start
+## 10-Second Onboarding (`aegis init` & `aegis doctor`)
 
 ```bash
-npm install
-npm run verify:all   # Runs Rust cargo test + release build + TypeScript typecheck & 21 E2E security suites
+npm install && npm run build:kernel && npm run build
+
+# 1. Generate starter aegis.yaml + ready-to-paste Cursor / Claude Code / Antigravity config
+node dist/src/cli.js init --preset postgres --env prod
+
+# 2. Verify native Rust daemon latency (~0.02ms/op), policy rules, and SHA-256 audit chain
+node dist/src/cli.js doctor
 ```
 
 ### 1. Wrap Any MCP Server (Claude Code / Cursor / Antigravity)

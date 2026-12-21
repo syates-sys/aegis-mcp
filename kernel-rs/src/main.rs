@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 
 /// Deterministic, zero-dependency policy kernel for AegisMCP.
 ///
@@ -357,6 +357,17 @@ fn strip_trailing_comments_and_semi(raw: &str) -> String {
             last_token_is_semi = false;
             continue;
         }
+        if ch == '$' {
+            if let Some((tag_len, end_pos)) = match_dollar_quote(&chars, i) {
+                let _ = tag_len;
+                if let Some(after) = end_pos {
+                    i = after;
+                    last_code_end = i;
+                    last_token_is_semi = false;
+                    continue;
+                }
+            }
+        }
         if ch == '-' && next == '-' {
             let third = if i + 2 < n { chars[i + 2] } else { ' ' };
             if third.is_whitespace() || (third as u32) < 0x20 {
@@ -407,6 +418,181 @@ fn strip_trailing_comments_and_semi(raw: &str) -> String {
 
     let end = if last_token_is_semi { prev_before_semi } else { last_code_end };
     chars[..end].iter().collect::<String>().trim_end().to_string()
+}
+
+/// Match PostgreSQL dollar-quoted strings `$$...$$` or `$tag$...$tag$` (where tag starts with ASCII letter or `_`, NOT digit `$1`).
+/// Returns `Some((opener_len, Some(after_closer_idx)))` if closed, `Some((opener_len, None))` if unclosed, or `None` if not a dollar quote opener.
+fn match_dollar_quote(chars: &[char], start: usize) -> Option<(usize, Option<usize>)> {
+    let n = chars.len();
+    if start >= n || chars[start] != '$' {
+        return None;
+    }
+    let mut j = start + 1;
+    if j < n && chars[j] == '$' {
+        // Empty tag `$$`
+        j += 1;
+    } else if j < n && (chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+        j += 1;
+        while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        if j >= n || chars[j] != '$' {
+            return None;
+        }
+        j += 1;
+    } else {
+        return None;
+    }
+    let tag: Vec<char> = chars[start..j].to_vec();
+    let tlen = tag.len();
+    let mut k = j;
+    while k + tlen <= n {
+        if chars[k..k + tlen] == tag[..] {
+            return Some((tlen, Some(k + tlen)));
+        }
+        k += 1;
+    }
+    Some((tlen, None))
+}
+
+/// Detect tautological WHERE clauses on UPDATE/DELETE such as `WHERE 1=1`, `WHERE true`, `WHERE 'a'='a'`,
+/// `WHERE id = id`, or `WHERE id = 1 OR 1=1`, while allowing ORM idioms like `WHERE 1=1 AND id = 1`.
+fn has_tautology_where(top_level: &str) -> bool {
+    let upper = top_level.to_ascii_uppercase();
+    // Locate top-level WHERE word
+    let bytes = upper.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut where_end = None;
+    let mut idx = 0;
+    while idx + 5 <= bytes.len() {
+        if &bytes[idx..idx + 5] == b"WHERE" {
+            let l = idx == 0 || !is_word(bytes[idx - 1]);
+            let r = idx + 5 == bytes.len() || !is_word(bytes[idx + 5]);
+            if l && r {
+                where_end = Some(idx + 5);
+                break;
+            }
+        }
+        idx += 1;
+    }
+    let Some(w_start) = where_end else { return false };
+    let mut clause = &upper[w_start..];
+
+    // Strip trailing ORDER BY / LIMIT / RETURNING / FOR clauses
+    for tail_kw in ["ORDER", "LIMIT", "RETURNING", "OFFSET"] {
+        let tb = clause.as_bytes();
+        let kw_b = tail_kw.as_bytes();
+        let mut p = 0;
+        while p + kw_b.len() <= tb.len() {
+            if &tb[p..p + kw_b.len()] == kw_b {
+                let l = p == 0 || !is_word(tb[p - 1]);
+                let r = p + kw_b.len() == tb.len() || !is_word(tb[p + kw_b.len()]);
+                if l && r {
+                    clause = &clause[..p];
+                    break;
+                }
+            }
+            p += 1;
+        }
+    }
+
+    let trimmed = clause.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Tokenize into words/placeholders/operators and split by top-level `OR`
+    let mut branches: Vec<Vec<String>> = vec![Vec::new()];
+    let cchars: Vec<char> = trimmed.chars().collect();
+    let mut c = 0;
+    while c < cchars.len() {
+        let ch = cchars[c];
+        if ch.is_whitespace() {
+            c += 1;
+            continue;
+        }
+        if ch == '\'' && c + 1 < cchars.len() && cchars[c + 1] == '\'' {
+            branches.last_mut().unwrap().push("''".to_string());
+            c += 2;
+            continue;
+        }
+        if ch == '$' && c + 1 < cchars.len() && cchars[c + 1].is_ascii_digit() {
+            let s = c;
+            c += 1;
+            while c < cchars.len() && cchars[c].is_ascii_digit() {
+                c += 1;
+            }
+            branches.last_mut().unwrap().push(cchars[s..c].iter().collect());
+            continue;
+        }
+        if ch == '?' {
+            branches.last_mut().unwrap().push("?".to_string());
+            c += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let s = c;
+            while c < cchars.len() && (cchars[c].is_ascii_alphanumeric() || cchars[c] == '_' || cchars[c] == '.') {
+                c += 1;
+            }
+            let tok: String = cchars[s..c].iter().collect();
+            if tok == "OR" {
+                branches.push(Vec::new());
+            } else {
+                branches.last_mut().unwrap().push(tok);
+            }
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let s = c;
+            while c < cchars.len() && (cchars[c].is_ascii_digit() || cchars[c] == '.') {
+                c += 1;
+            }
+            branches.last_mut().unwrap().push(cchars[s..c].iter().collect());
+            continue;
+        }
+        if c + 1 < cchars.len() {
+            let two: String = cchars[c..c + 2].iter().collect();
+            if two == "!=" || two == "<>" || two == "<=" || two == ">=" {
+                branches.last_mut().unwrap().push(two);
+                c += 2;
+                continue;
+            }
+        }
+        branches.last_mut().unwrap().push(ch.to_string());
+        c += 1;
+    }
+
+    let non_col_words = ["TRUE", "FALSE", "NULL", "IS", "NOT", "AND", "BINARY", "UNKNOWN"];
+    for br in &branches {
+        if br.is_empty() {
+            continue;
+        }
+        // Explicitly allow `WHERE FALSE` / `WHERE 0` / `WHERE 1=0` no-op filters? No — check if branch has any column/param reference or EXISTS
+        if br.iter().any(|t| t == "EXISTS") {
+            continue;
+        }
+        let has_col_or_param = br.iter().any(|t| {
+            if t == "?" || t.starts_with('$') {
+                return true;
+            }
+            let first = t.chars().next().unwrap_or('\0');
+            (first.is_ascii_alphabetic() || first == '_') && !non_col_words.contains(&t.as_str())
+        });
+        if !has_col_or_param {
+            // Pure constant branch (e.g. `1 = 1`, `TRUE`, `'' = ''`, `1`, `NOT FALSE`, `NULL IS NULL`)
+            // Only exempt explicit constant-false no-ops (`FALSE`, `0`, `1 = 0`)
+            let joined = br.join(" ");
+            if joined != "FALSE" && joined != "0" && joined != "1 = 0" {
+                return true;
+            }
+        }
+        // Self-equality tautology: `<col> = <col>` (3 tokens where lhs == rhs)
+        if br.len() == 3 && br[1] == "=" && br[0] == br[2] {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, String), (&'static str, &'static str)> {
@@ -482,6 +668,22 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
             stripped.push(' ');
             kw_safe.push_str(" _id_ ");
             continue;
+        }
+
+        if ch == '$' {
+            if let Some((_tlen, end_opt)) = match_dollar_quote(&chars, i) {
+                match end_opt {
+                    Some(after) => {
+                        stripped.push_str(" '' ");
+                        kw_safe.push_str(" '' ");
+                        i = after;
+                        continue;
+                    }
+                    None => {
+                        return Err(("SQL_UNTERMINATED_DOLLAR_STR", "Unterminated PostgreSQL dollar-quoted string"));
+                    }
+                }
+            }
         }
 
         if ch == '-' && next == '-' {
@@ -649,7 +851,7 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
     let admin_kws = [
         "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE", "CALL", "EXECUTE", "PREPARE",
         "DEALLOCATE", "FLUSH", "RESET", "PURGE", "KILL", "LOCK", "UNLOCK", "RENAME", "HANDLER",
-        "LOAD", "SHUTDOWN",
+        "LOAD", "SHUTDOWN", "COPY", "DO",
     ];
     for kw in admin_kws {
         if contains_word_ci(&kw_safe, kw) {
@@ -698,6 +900,12 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
     }
     if (lead == "UPDATE" || lead == "DELETE") && !contains_word_ci(&top_level, "WHERE") {
         return deny("SQL_MISSING_WHERE", format!("{} requires a top-level WHERE clause", lead));
+    }
+    if (lead == "UPDATE" || lead == "DELETE") && has_tautology_where(&top_level) {
+        return deny(
+            "SQL_TAUTOLOGY_WHERE",
+            format!("{} contains a tautological WHERE clause (e.g. WHERE 1=1 or OR true)", lead),
+        );
     }
 
     allow("SQL_TEST_DML_ALLOW", format!("Guarded {} allowed on env=\"{}\"", lead, env), true)
@@ -1061,20 +1269,14 @@ fn evaluate(env: &str, mode: &str, protocol: &str, stmt: &str) -> Decision {
     }
 }
 
-fn main() {
-    let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() {
-        println!("{{\"decision\":\"DENY\",\"ruleId\":\"IO_ERR\",\"reason\":\"Failed to read stdin\",\"isMutation\":false,\"kernel\":\"rust-native\"}}");
-        return;
-    }
-    let fields = match parse_top_level_json_strings(&input) {
+fn format_eval_line(input: &str) -> String {
+    let fields = match parse_top_level_json_strings(input) {
         Ok(m) => m,
         Err(msg) => {
-            println!(
+            return format!(
                 "{{\"decision\":\"DENY\",\"ruleId\":\"JSON_PARSE_ERR\",\"reason\":\"{}\",\"isMutation\":false,\"kernel\":\"rust-native\"}}",
                 json_escape(msg)
             );
-            return;
         }
     };
     let env = fields.get("env").map(String::as_str).unwrap_or("");
@@ -1083,13 +1285,45 @@ fn main() {
     let stmt = fields.get("statement").map(String::as_str).unwrap_or("");
 
     let res = evaluate(env, mode, protocol, stmt);
-    println!(
+    format!(
         "{{\"decision\":\"{}\",\"ruleId\":\"{}\",\"reason\":\"{}\",\"isMutation\":{},\"kernel\":\"rust-native\"}}",
         res.decision,
         res.rule_id,
         json_escape(&res.reason),
         res.is_mutation
-    );
+    )
+}
+
+fn main() {
+    let is_daemon = std::env::args().any(|a| a == "--daemon");
+    if is_daemon {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out = io::BufWriter::new(stdout.lock());
+        for line_res in stdin.lock().lines() {
+            match line_res {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let resp = format_eval_line(trimmed);
+                    if writeln!(out, "{}", resp).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        return;
+    }
+
+    let mut input = String::new();
+    if io::stdin().read_to_string(&mut input).is_err() {
+        println!("{{\"decision\":\"DENY\",\"ruleId\":\"IO_ERR\",\"reason\":\"Failed to read stdin\",\"isMutation\":false,\"kernel\":\"rust-native\"}}");
+        return;
+    }
+    println!("{}", format_eval_line(&input));
 }
 
 #[cfg(test)]

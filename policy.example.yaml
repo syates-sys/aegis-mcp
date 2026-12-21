@@ -1,6 +1,14 @@
 # AegisMCP Policy-as-Code Configuration (YAML)
 version: "1.0"
 policyName: "default-zero-trust-policy"
+# Optional fallback env for community MCP servers whose tool arguments omit `env` (e.g. @modelcontextprotocol/server-postgres)
+# defaultEnv: "prod"
+unknownToolPolicy: "allow_readonly"
+passthroughTools:
+  - list_tables
+  - describe_table
+  - list_schemas
+  - list_collections
 
 environments:
   prod:
@@ -33,6 +41,7 @@ environments:
       - secret
       - api_key
     requireWhereOnSqlMutation: true
+    blockTautologyWhere: true
     blockDdl: true
     requireReadAfterWrite: true
     requireNonEmptyFilterOnMongoMany: true

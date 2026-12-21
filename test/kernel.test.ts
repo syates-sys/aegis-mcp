@@ -10,9 +10,10 @@ import { ApprovalManager } from "../src/approval/manager.js";
 import { AuditLedger } from "../src/audit/ledger.js";
 import { startDashboardServer } from "../src/dashboard/server.js";
 import { startHttpMcpGateway } from "../src/gateway/http-gateway.js";
-import { evaluateWithKernel, resolveKernelBinary } from "../src/kernel/bridge.js";
+import { evaluateWithKernel, evaluateWithKernelAsync, resolveKernelBinary } from "../src/kernel/bridge.js";
 import { evaluateStatement } from "../src/kernel/evaluator.js";
 import { MutationRateLimiter } from "../src/kernel/rate-limiter.js";
+import { extractMcpToolStatements } from "../src/mcp/extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "../src/mcp/framing.js";
 import { DEFAULT_POLICY, parsePolicyFile, PolicyStore } from "../src/policy/loader.js";
 import { compileSafePolicyRegex } from "../src/policy/safe-regex.js";
@@ -1315,6 +1316,237 @@ test("Short-lived proxy & CLI flush slow (220ms) Feishu webhooks before exit, de
     }
   } finally {
     await new Promise<void>((resolve) => slowHook.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.4 Differential Parity: Persistent Rust --daemon and TypeScript evaluator agree 100% on PG dollar-quotes & WHERE tautologies", async () => {
+  const cases: Array<{ env: "prod" | "test"; proto: "sql" | "mongo" | "redis"; stmt: string; expected: "ALLOW" | "DENY" }> = [
+    // PostgreSQL dollar-quoted strings & positional $1 parameters
+    { env: "prod", proto: "sql", stmt: "SELECT $$DELETE FROM users$$ AS literal_text", expected: "ALLOW" },
+    { env: "prod", proto: "sql", stmt: "SELECT $tag$DROP TABLE users; -- safe literal$tag$", expected: "ALLOW" },
+    { env: "prod", proto: "sql", stmt: "SELECT * FROM users WHERE id = $1 AND status = $2", expected: "ALLOW" },
+    { env: "prod", proto: "sql", stmt: "SELECT $$unterminated dollar quote", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DO $$ BEGIN PERFORM 1; END $$", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "COPY users TO PROGRAM 'id'", expected: "DENY" },
+    // Tautology WHERE clauses on UPDATE / DELETE (must be blocked on test!)
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 0 WHERE 1=1", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE 1 = 1", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE true", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE 'a' = 'a'", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 0 WHERE id = id", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE id = 42 OR 1=1", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE id = 42 OR TRUE", expected: "DENY" },
+    // Legitimate ORM idioms & parameterized mutations (must be ALLOWED on test!)
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 1 WHERE 1=1 AND id = 42", expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 1 WHERE id = $1", expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE id = ?", expected: "ALLOW" },
+    // Mongo & Redis sanity under persistent daemon
+    { env: "test", proto: "mongo", stmt: 'db.getCollection("logs").deleteMany({})', expected: "DENY" },
+    { env: "prod", proto: "redis", stmt: "SCAN 0 COUNT 50", expected: "ALLOW" },
+  ];
+
+  // Fire all evaluations concurrently through the persistent Rust `--daemon` client to test async FIFO pipelining!
+  const daemonResults = await Promise.all(
+    cases.map((c) => evaluateWithKernelAsync({ env: c.env, protocol: c.proto, statement: c.stmt }, DEFAULT_POLICY)),
+  );
+
+  for (let i = 0; i < cases.length; i++) {
+    const c = cases[i];
+    const tsRes = evaluateStatement({ env: c.env, protocol: c.proto, statement: c.stmt }, DEFAULT_POLICY);
+    const rsRes = daemonResults[i];
+    assert.equal(rsRes.kernel, "rust-native", `Expected rust-native daemon for case #${i}: ${c.stmt}`);
+    assert.equal(tsRes.decision, c.expected, `TS mismatch for "${c.stmt}": got ${tsRes.decision} (${tsRes.ruleId})`);
+    assert.equal(rsRes.decision, c.expected, `Rust daemon mismatch for "${c.stmt}": got ${rsRes.decision} (${rsRes.ruleId})`);
+  }
+});
+
+test("v0.4 Universal MCP Extractor handles --default-env community servers, structured ORM/Mongo/Redis args, and --strict-tools", () => {
+  // 1. Official @modelcontextprotocol/server-postgres style `{ sql }` WITHOUT `env` works seamlessly with defaultEnv="prod"
+  const pgRead = extractMcpToolStatements({ sql: "SELECT * FROM users LIMIT 5" }, DEFAULT_POLICY, {
+    toolName: "query",
+    defaultEnv: "prod",
+  });
+  assert.equal(pgRead.ok, true);
+  if (pgRead.ok) {
+    assert.equal(pgRead.items.length, 1);
+    assert.equal(pgRead.items[0].env, "prod");
+    assert.equal(evaluateStatement(pgRead.items[0], DEFAULT_POLICY).decision, "ALLOW");
+  }
+
+  // 2. Non-standard 3rd-party ORM MCP `{ table: "users", action: "delete", id: 1 }` is synthesized & BLOCKED on prod!
+  const ormDeleteProd = extractMcpToolStatements({ table: "users", action: "delete", id: 1 }, DEFAULT_POLICY, {
+    toolName: "orm_mutate",
+    defaultEnv: "prod",
+  });
+  assert.equal(ormDeleteProd.ok, true);
+  if (ormDeleteProd.ok) {
+    assert.equal(ormDeleteProd.items.length, 1);
+    assert.equal(evaluateStatement(ormDeleteProd.items[0], DEFAULT_POLICY).decision, "DENY");
+  }
+
+  // 3. ORM delete WITHOUT filter `{ table: "users", action: "delete" }` is synthesized as `DELETE FROM users` -> BLOCKED on test (`SQL_MISSING_WHERE`)!
+  const ormUnfilteredTest = extractMcpToolStatements({ table: "users", action: "delete" }, DEFAULT_POLICY, {
+    toolName: "orm_mutate",
+    defaultEnv: "test",
+  });
+  assert.equal(ormUnfilteredTest.ok, true);
+  if (ormUnfilteredTest.ok) {
+    const dec = evaluateStatement(ormUnfilteredTest.items[0], DEFAULT_POLICY);
+    assert.equal(dec.decision, "DENY");
+    assert.equal(dec.ruleId, "SQL_MISSING_WHERE");
+  }
+
+  // 4. Structured MongoDB MCP `delete-many` with empty filter `{}` -> BLOCKED (`MONGO_EMPTY_MANY_FILTER`)
+  const mongoMany = extractMcpToolStatements({ collection: "events", filter: {} }, DEFAULT_POLICY, {
+    toolName: "delete-many",
+    defaultEnv: "test",
+  });
+  assert.equal(mongoMany.ok, true);
+  if (mongoMany.ok) {
+    assert.equal(evaluateStatement(mongoMany.items[0], DEFAULT_POLICY).decision, "DENY");
+  }
+
+  // 5. Unrecognized mutating tool name `wipe_everything` with opaque args `{ confirm: true }` is FAIL-CLOSED even in default mode!
+  const opaqueMut = extractMcpToolStatements({ confirm: true }, DEFAULT_POLICY, {
+    toolName: "delete_custom_resource",
+    defaultEnv: "prod",
+  });
+  assert.equal(opaqueMut.ok, false);
+
+  // 6. `--strict-tools` blocks arbitrary opaque tools `{ foo: "bar" }`, while permitting safe `list_tables` introspection!
+  const strictBlocked = extractMcpToolStatements({ foo: "bar" }, DEFAULT_POLICY, {
+    toolName: "custom_mystery_tool",
+    defaultEnv: "prod",
+    strictTools: true,
+  });
+  assert.equal(strictBlocked.ok, false);
+
+  const strictIntrospect = extractMcpToolStatements({}, DEFAULT_POLICY, {
+    toolName: "list_tables",
+    defaultEnv: "prod",
+    strictTools: true,
+  });
+  assert.equal(strictIntrospect.ok, true);
+});
+
+test("v0.4 HTTP Gateway self-heals crashed downstream MCP child + O(1) AuditLedger & aegis init/doctor CLI", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-v04-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const approvalsFile = path.join(tmpDir, "approvals.json");
+  const crashOnceDownstream = path.join(tmpDir, "crash-once.mjs");
+  const markerFile = path.join(tmpDir, "crashed.flag");
+
+  // First process instance crashes on first request; respawned second instance serves requests normally!
+  fs.writeFileSync(
+    crashOnceDownstream,
+    `import fs from "node:fs";
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const req = JSON.parse(line);
+    if (!fs.existsSync(${JSON.stringify(markerFile)})) {
+      fs.writeFileSync(${JSON.stringify(markerFile)}, "1");
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ healed: true, pid: process.pid }) }] }
+    }) + "\\n");
+  }
+});`,
+    "utf8",
+  );
+
+  const gw = await startHttpMcpGateway({
+    downstreamCmd: process.execPath,
+    downstreamArgs: [crashOnceDownstream],
+    host: "127.0.0.1",
+    port: 0,
+    auditPath: auditFile,
+    approvalsPath: approvalsFile,
+    defaultEnv: "prod",
+    clients: [{ actor: "sean", role: "sre_admin", token: "tok_heal" }],
+  });
+
+  try {
+    const url = `http://127.0.0.1:${gw.port}/mcp`;
+    // 1st call triggers downstream crash -> returns clean JSON-RPC error instead of hanging!
+    const r1 = (await fetch(url, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_heal", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "query", arguments: { sql: "SELECT 1" } } }),
+    }).then((r) => r.json())) as { error?: { message: string } };
+    assert.ok(r1.error, "Expected clean error on downstream crash");
+
+    // Wait briefly for supervisor auto-respawn (or immediate on-demand respawn)
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 2nd call (notice: NO `env` field in arguments — uses Gateway `defaultEnv: "prod"`!) succeeds on respawned child!
+    const r2 = (await fetch(url, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_heal", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "query", arguments: { sql: "SELECT 2" } } }),
+    }).then((r) => r.json())) as { result: { content: Array<{ text: string }> } };
+    assert.match(r2.result.content[0].text, /"healed":\s*true/);
+
+    const health = (await fetch(`http://127.0.0.1:${gw.port}/healthz`).then((r) => r.json())) as {
+      ok: boolean;
+      downstreamAlive: boolean;
+      respawnCount: number;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.downstreamAlive, true);
+    assert.ok(health.respawnCount >= 1, `Expected respawnCount >= 1, got ${health.respawnCount}`);
+
+    // O(1) AuditLedger multi-entry tail & chain verification
+    const ledger = new AuditLedger(auditFile);
+    for (let i = 0; i < 60; i++) {
+      ledger.append({
+        actor: "bench",
+        statement: `SELECT ${i}`,
+        result: evaluateStatement({ env: "prod", protocol: "sql", statement: `SELECT ${i}` }, DEFAULT_POLICY),
+        durationMs: 0,
+      });
+    }
+    const lastFive = ledger.tail(5);
+    assert.equal(lastFive.length, 5);
+    assert.equal(lastFive[4].seq, 62);
+    assert.deepEqual(ledger.verifyIntegrity(), { ok: true, count: 62 });
+
+    // Exercise `aegis init` & `aegis doctor` CLI onboarding flow
+    const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+    const initPolicy = path.join(tmpDir, "starter-aegis.yaml");
+    const initCode = await new Promise<number | null>((resolve) => {
+      const p = spawn(process.execPath, [cliPath, "init", "--preset", "postgres", "--env", "prod", "--strict", "--out", initPolicy], {
+        stdio: "ignore",
+      });
+      p.on("close", resolve);
+    });
+    assert.equal(initCode, 0);
+    assert.ok(fs.existsSync(initPolicy));
+
+    const docRes = await new Promise<{ code: number | null; out: string }>((resolve) => {
+      let out = "";
+      const p = spawn(process.execPath, [cliPath, "doctor", "--policy", initPolicy, "--audit", auditFile], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      p.stdout.on("data", (c: Buffer) => (out += c.toString("utf8")));
+      p.on("close", (code) => resolve({ code, out }));
+    });
+    assert.equal(docRes.code, 0);
+    const docJson = JSON.parse(docRes.out) as { ok: boolean; kernel: { mode: string; avgEvalLatencyMs: number } };
+    assert.equal(docJson.ok, true);
+    assert.equal(docJson.kernel.mode, "rust-native-daemon");
+    assert.ok(docJson.kernel.avgEvalLatencyMs < 5, `Expected sub-5ms daemon latency, got ${docJson.kernel.avgEvalLatencyMs}ms`);
+  } finally {
+    await gw.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -1,13 +1,12 @@
-import { spawnSync } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { EvaluationDecision, EvaluationRequest, FirewallPolicy } from "../policy/types.js";
+import type { EnvironmentPolicy, EvaluationDecision, EvaluationRequest, FirewallPolicy } from "../policy/types.js";
 import { evaluateStatement } from "./evaluator.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-// dist/src/kernel/bridge.js -> package root is 3 levels up
 const PKG_ROOT = path.resolve(__dirname, "..", "..", "..");
 
 interface NativeKernelOutput {
@@ -34,11 +33,227 @@ export function resolveKernelBinary(explicitPath?: string): string | null {
   return null;
 }
 
+function mergeNativeAndTsDecision(
+  req: EvaluationRequest,
+  envKey: string,
+  envCfg: EnvironmentPolicy,
+  policy: FirewallPolicy,
+  nativeRes: NativeKernelOutput,
+): EvaluationDecision & { kernel: string } {
+  if (nativeRes.decision !== "ALLOW") {
+    return {
+      decision: "DENY",
+      ruleId: nativeRes.ruleId || "KERNEL_NON_ALLOW",
+      reason: nativeRes.reason || `Native kernel returned non-ALLOW decision: ${String(nativeRes.decision)}`,
+      env: envKey,
+      protocol: req.protocol,
+      isMutation: false,
+      requireReadAfterWrite: false,
+      sessionReadOnly: envCfg.sessionReadOnly ?? true,
+      kernel: nativeRes.kernel || "rust-native",
+    };
+  }
+  const tsDecision = evaluateStatement(req, policy);
+  return {
+    ...tsDecision,
+    kernel: nativeRes.kernel || "rust-native",
+  };
+}
+
 /**
- * Defense-in-depth evaluation:
- * 1. If a native kernel binary (Rust today; Rattle/Verus verified binary via AEGIS_KERNEL_BIN tomorrow)
- *    is available, invoke it first. Any DENY or crash fails CLOSED immediately.
- * 2. Overlay full Policy-as-Code rules (blockedTables, requireApprovalPatterns, sessionReadOnly, etc.).
+ * Persistent non-blocking Rust `--daemon` co-process client.
+ * Eliminates `spawnSync` main-thread event-loop stalls and fork/exec overhead under concurrent HTTP Gateway / Proxy load.
+ * Automatically `unref()`s when idle so short-lived CLI processes exit cleanly, and fails closed + respawns on crash.
+ */
+class KernelDaemonClient {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private buf = "";
+  private readonly queue: Array<{
+    resolve: (res: NativeKernelOutput | { error: string }) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
+
+  constructor(private readonly binPath: string) {}
+
+  private updateRefState(): void {
+    if (!this.child) return;
+    const handles = [
+      this.child,
+      this.child.stdin as unknown as { ref?: () => void; unref?: () => void },
+      this.child.stdout as unknown as { ref?: () => void; unref?: () => void },
+      this.child.stderr as unknown as { ref?: () => void; unref?: () => void },
+    ];
+    if (this.queue.length > 0) {
+      for (const h of handles) h?.ref?.();
+    } else {
+      for (const h of handles) h?.unref?.();
+    }
+  }
+
+  private ensureSpawned(): ChildProcessWithoutNullStreams {
+    if (this.child && this.child.exitCode === null && !this.child.killed) {
+      return this.child;
+    }
+    this.buf = "";
+    const proc = spawn(this.binPath, ["--daemon"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    proc.stderr.resume();
+    this.child = proc;
+
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (chunk: string) => {
+      this.buf += chunk;
+      let nl = this.buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = this.buf.slice(0, nl).trim();
+        this.buf = this.buf.slice(nl + 1);
+        nl = this.buf.indexOf("\n");
+        if (!line) continue;
+        const item = this.queue.shift();
+        if (!item) continue;
+        clearTimeout(item.timer);
+        try {
+          item.resolve(JSON.parse(line) as NativeKernelOutput);
+        } catch {
+          item.resolve({ error: "Invalid JSON from kernel daemon" });
+        }
+      }
+      this.updateRefState();
+    });
+
+    const failAll = (reason: string) => {
+      if (this.child === proc) {
+        this.child = null;
+      }
+      while (this.queue.length > 0) {
+        const item = this.queue.shift()!;
+        clearTimeout(item.timer);
+        item.resolve({ error: reason });
+      }
+    };
+
+    proc.on("error", (err) => failAll(err.message));
+    proc.on("close", (code) => failAll(`Kernel daemon exited (${code ?? "signal"})`));
+    this.updateRefState();
+    return proc;
+  }
+
+  evaluateLine(jsonLine: string, timeoutMs = 2500): Promise<NativeKernelOutput | { error: string }> {
+    return new Promise((resolve) => {
+      let proc: ChildProcessWithoutNullStreams;
+      try {
+        proc = this.ensureSpawned();
+      } catch (err) {
+        resolve({ error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+      const timer = setTimeout(() => {
+        const idx = this.queue.findIndex((q) => q.timer === timer);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        if (this.child === proc) this.child = null;
+        resolve({ error: "Native policy kernel daemon timed out (fail-closed)" });
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.queue.push({ resolve, timer });
+      this.updateRefState();
+      try {
+        proc.stdin.write(`${jsonLine}\n`);
+      } catch (err) {
+        const idx = this.queue.findIndex((q) => q.timer === timer);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        clearTimeout(timer);
+        this.updateRefState();
+        resolve({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+}
+
+const daemonPool = new Map<string, KernelDaemonClient>();
+
+function evalOneShotAsync(bin: string, payload: string): Promise<NativeKernelOutput | { error: string }> {
+  return new Promise((resolve) => {
+    const proc = execFile(bin, [], { timeout: 3000, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
+      if (err || !stdout.trim()) {
+        resolve({ error: err?.message || stderr || "Empty kernel output" });
+        return;
+      }
+      try {
+        resolve(JSON.parse(stdout.trim()) as NativeKernelOutput);
+      } catch {
+        resolve({ error: "Invalid JSON from native kernel" });
+      }
+    });
+    proc.stdin?.end(payload);
+  });
+}
+
+/**
+ * Non-blocking async kernel evaluation for high-concurrency MCP Proxy and Streamable HTTP Gateway.
+ * Uses the persistent `--daemon` Rust co-process (~0.02ms/op, zero main-thread stalls); falls back cleanly
+ * to async one-shot execution if an external `AEGIS_KERNEL_BIN` binary does not implement `--daemon`.
+ */
+export async function evaluateWithKernelAsync(
+  req: EvaluationRequest,
+  policy: FirewallPolicy,
+  kernelBinPath?: string,
+): Promise<EvaluationDecision & { kernel: string }> {
+  const envKey = String(req.env || "").trim().toLowerCase();
+  const envCfg = policy.environments[envKey];
+  const bin = resolveKernelBinary(kernelBinPath);
+
+  if (!bin || !envCfg) {
+    const tsDecision = evaluateStatement(req, policy);
+    return { ...tsDecision, kernel: "ts-fallback" };
+  }
+
+  const payload = JSON.stringify({
+    env: envKey,
+    mode: envCfg.mode,
+    protocol: req.protocol,
+    statement: req.statement,
+  });
+
+  const isBundledDaemonCapable = path.basename(bin).startsWith("aegis-kernel");
+  let nativeOut: NativeKernelOutput | { error: string };
+
+  if (isBundledDaemonCapable) {
+    let client = daemonPool.get(bin);
+    if (!client) {
+      client = new KernelDaemonClient(bin);
+      daemonPool.set(bin, client);
+    }
+    nativeOut = await client.evaluateLine(payload);
+  } else {
+    nativeOut = await evalOneShotAsync(bin, payload);
+  }
+
+  if ("error" in nativeOut) {
+    return {
+      decision: "DENY",
+      ruleId: "KERNEL_EXEC_ERROR",
+      reason: `Native policy kernel failed (fail-closed): ${nativeOut.error}`,
+      env: req.env,
+      protocol: req.protocol,
+      isMutation: false,
+      requireReadAfterWrite: false,
+      sessionReadOnly: true,
+      kernel: "native-error",
+    };
+  }
+
+  return mergeNativeAndTsDecision(req, envKey, envCfg, policy, nativeOut);
+}
+
+/**
+ * Synchronous defense-in-depth evaluation (kept for synchronous CLI & unit test callers).
  */
 export function evaluateWithKernel(
   req: EvaluationRequest,
@@ -54,7 +269,6 @@ export function evaluateWithKernel(
     return { ...tsDecision, kernel: "ts-fallback" };
   }
 
-  // Run native Rust/verified kernel FIRST so kernel-denied attacks never consume rate-limit quota
   const payload = JSON.stringify({
     env: envKey,
     mode: envCfg.mode,
@@ -100,23 +314,5 @@ export function evaluateWithKernel(
     };
   }
 
-  if (nativeRes.decision !== "ALLOW") {
-    return {
-      decision: "DENY",
-      ruleId: nativeRes.ruleId || "KERNEL_NON_ALLOW",
-      reason: nativeRes.reason || `Native kernel returned non-ALLOW decision: ${String(nativeRes.decision)}`,
-      env: envKey,
-      protocol: req.protocol,
-      isMutation: false,
-      requireReadAfterWrite: false,
-      sessionReadOnly: envCfg.sessionReadOnly ?? true,
-      kernel: nativeRes.kernel || "rust-native",
-    };
-  }
-
-  const tsDecision = evaluateStatement(req, policy);
-  return {
-    ...tsDecision,
-    kernel: nativeRes.kernel || "rust-native",
-  };
+  return mergeNativeAndTsDecision(req, envKey, envCfg, policy, nativeRes);
 }
