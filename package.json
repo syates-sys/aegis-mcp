@@ -1,6 +1,6 @@
 {
   "name": "aegis-mcp",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Deterministic Zero-Trust Security Firewall & Policy Kernel for AI Agents (MCP Proxy + SQL/Mongo/Redis Guard + Redaction + Hash-Chained Audit Ledger).",
   "author": "Sean Yates",
   "homepage": "https://github.com/syates-sys/aegis-mcp#readme",
@@ -26,6 +26,7 @@
   ],
   "files": [
     "dist/src/**",
+    "prebuilds/**",
     "assets/**",
     "policy.example.yaml",
     "policy.example.json",
@@ -51,7 +52,9 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
     "verify": "npm run typecheck && npm test",
-    "verify:all": "npm run test:kernel && npm run build:kernel && npm run verify"
+    "verify:all": "npm run test:kernel && npm run build:kernel && npm run verify",
+    "stage:prebuild": "node -e \"const fs=require('fs'),p=require('path');const ext=process.platform==='win32'?'.exe':'';const src=p.join('kernel-rs','target','release','aegis-kernel'+ext);const dst=p.join('prebuilds','aegis-kernel-'+process.platform+'-'+process.arch+ext);if(fs.existsSync(src)&&!fs.existsSync(dst)){fs.mkdirSync('prebuilds',{recursive:true});fs.copyFileSync(src,dst);if(process.platform!=='win32')fs.chmodSync(dst,0o755);}\"",
+    "prepack": "npm run build && npm run stage:prebuild"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

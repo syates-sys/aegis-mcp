@@ -55,32 +55,33 @@
 
 ---
 
-## 10-Second Onboarding (`aegis init` & `aegis doctor`)
+## 10-Second Zero-Install Onboarding (`npx`)
+
+Ships with **prebuilt native Rust policy kernels** for **macOS (Apple Silicon & Intel)**, **Linux x64**, and **Windows x64**—no `git clone` and no local Rust toolchain required:
 
 ```bash
-npm install && npm run build:kernel && npm run build
-
 # 1. Generate starter aegis.yaml + ready-to-paste Cursor / Claude Code / Antigravity config
-node dist/src/cli.js init --preset postgres --env prod
+npx -y aegis-mcp init --preset postgres --env prod
 
 # 2. Verify native Rust daemon latency (~0.02ms/op), policy rules, and SHA-256 audit chain
-node dist/src/cli.js doctor
+npx -y aegis-mcp doctor
 ```
 
-### 1. Wrap Any MCP Server (Claude Code / Cursor / Antigravity)
+### 1. Wrap Any MCP Server in One Line (Claude Code / Cursor / Antigravity)
 
 ```json
 {
   "mcpServers": {
-    "db-protected": {
-      "command": "node",
+    "postgres-prod-protected": {
+      "command": "npx",
       "args": [
-        "/abs/path/to/aegis-mcp/dist/src/cli.js",
+        "-y",
+        "aegis-mcp",
         "proxy",
-        "--policy", "/abs/path/to/aegis-mcp/policy.example.yaml",
+        "--default-env", "prod",
         "--downstream-framing", "auto",
         "--",
-        "node", "/abs/path/to/your-downstream-db-mcp.mjs"
+        "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://readonly@localhost:5432/mydb"
       ]
     }
   }

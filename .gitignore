@@ -1,6 +1,7 @@
 node_modules/
 dist/
 kernel-rs/target/
+prebuilds/
 *.log
 .DS_Store
 .aegis-mcp/

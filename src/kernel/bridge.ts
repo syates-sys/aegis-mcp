@@ -17,18 +17,77 @@ interface NativeKernelOutput {
   kernel: string;
 }
 
+export function getPlatformKernelFilename(platform = process.platform, arch = process.arch): string {
+  const ext = platform === "win32" ? ".exe" : "";
+  return `aegis-kernel-${platform}-${arch}${ext}`;
+}
+
+function isBinaryCompatibleWithHost(filePath: string, platform = process.platform): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const hdr = Buffer.alloc(4);
+    const n = fs.readSync(fd, hdr, 0, 4, 0);
+    if (n < 4) return false;
+    if (platform === "linux") {
+      return hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46; // \x7ELF
+    }
+    if (platform === "darwin") {
+      const magic = hdr.readUInt32BE(0);
+      return magic === 0xcffaedfe || magic === 0xfeedfacf || magic === 0xcafebabe || magic === 0xbebafeca;
+    }
+    if (platform === "win32") {
+      return hdr[0] === 0x4d && hdr[1] === 0x5a; // MZ
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function ensureExecutableBit(filePath: string): void {
+  if (process.platform === "win32") return;
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+  } catch {
+    try {
+      fs.chmodSync(filePath, 0o755);
+    } catch {
+      // ignore read-only fs
+    }
+  }
+}
+
 export function resolveKernelBinary(explicitPath?: string): string | null {
+  const custom = explicitPath || process.env.AEGIS_KERNEL_BIN;
+  if (custom) {
+    return fs.existsSync(custom) ? custom : null;
+  }
+
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const prebuiltName = getPlatformKernelFilename();
   const candidates = [
-    explicitPath,
-    process.env.AEGIS_KERNEL_BIN,
-    path.resolve(PKG_ROOT, "kernel-rs", "target", "release", "aegis-kernel"),
-    path.resolve(PKG_ROOT, "kernel-rs", "target", "debug", "aegis-kernel"),
-    path.resolve(process.cwd(), "kernel-rs", "target", "release", "aegis-kernel"),
-    path.resolve(process.cwd(), "kernel-rs", "target", "debug", "aegis-kernel"),
-  ].filter((p): p is string => Boolean(p));
+    path.resolve(PKG_ROOT, "prebuilds", prebuiltName),
+    path.resolve(PKG_ROOT, "kernel-rs", "target", "release", `aegis-kernel${ext}`),
+    path.resolve(PKG_ROOT, "kernel-rs", "target", "debug", `aegis-kernel${ext}`),
+    path.resolve(process.cwd(), "prebuilds", prebuiltName),
+    path.resolve(process.cwd(), "kernel-rs", "target", "release", `aegis-kernel${ext}`),
+    path.resolve(process.cwd(), "kernel-rs", "target", "debug", `aegis-kernel${ext}`),
+  ];
 
   for (const bin of candidates) {
-    if (fs.existsSync(bin)) return bin;
+    if (fs.existsSync(bin) && isBinaryCompatibleWithHost(bin)) {
+      ensureExecutableBit(bin);
+      return bin;
+    }
   }
   return null;
 }

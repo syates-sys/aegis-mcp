@@ -55,34 +55,35 @@
 
 ---
 
-## 10 秒极速上手（`aegis init` & `aegis doctor`）
+## 10 秒免安装极速上手（`npx` 一键即用）
+
+内置 **macOS（Apple Silicon & Intel）、Linux x64、Windows x64** 四大平台**预编译原生 Rust 策略内核**——无需 `git clone`，本机也无需安装 Rust 编译环境：
 
 ```bash
-npm install && npm run build:kernel && npm run build
-
 # 1. 一键生成 aegis.yaml 策略文件并打印可直接粘贴到 Cursor / Claude Code / Antigravity 的配置片段
-node dist/src/cli.js init --preset postgres --env prod
+npx -y aegis-mcp init --preset postgres --env prod
 
 # 2. 运行环境与安全自检（实测常驻 Rust 内核微秒级延迟、策略合法性与审计哈希链完整性）
-node dist/src/cli.js doctor
+npx -y aegis-mcp doctor
 ```
 
-### 1. 一键包裹任意 MCP 服务（Claude Code / Cursor / Antigravity）
+### 1. 一行配置包裹任意 MCP 服务（Claude Code / Cursor / Antigravity）
 
-无需修改原有数据库 MCP 服务端代码，直接在其外层套入 `aegis proxy`：
+无需修改原有数据库 MCP 服务端代码，直接在其外层套入 `npx -y aegis-mcp proxy`：
 
 ```json
 {
   "mcpServers": {
-    "db-protected": {
-      "command": "node",
+    "postgres-prod-protected": {
+      "command": "npx",
       "args": [
-        "/abs/path/to/aegis-mcp/dist/src/cli.js",
+        "-y",
+        "aegis-mcp",
         "proxy",
-        "--policy", "/abs/path/to/aegis-mcp/policy.example.yaml",
+        "--default-env", "prod",
         "--downstream-framing", "auto",
         "--",
-        "node", "/abs/path/to/your-downstream-db-mcp.mjs"
+        "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://readonly@localhost:5432/mydb"
       ]
     }
   }

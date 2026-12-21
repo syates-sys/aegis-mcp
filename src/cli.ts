@@ -16,7 +16,7 @@ import type { FirewallProtocol } from "./policy/types.js";
 const __filename = fileURLToPath(import.meta.url);
 const CLI_ABS_PATH = path.resolve(__filename);
 
-const BOOLEAN_CLI_FLAGS = new Set(["verify", "hold-approvals", "strict-tools", "strict", "force"]);
+const BOOLEAN_CLI_FLAGS = new Set(["verify", "hold-approvals", "strict-tools", "strict", "force", "local"]);
 
 function usage(): string {
   return [
@@ -183,8 +183,8 @@ async function main(): Promise<void> {
     fs.mkdirSync(path.dirname(outFile), { recursive: true });
     fs.writeFileSync(outFile, renderStarterPolicyYaml(envTarget, presetInfo.proto, strict), "utf8");
 
-    const proxyArgs = [
-      CLI_ABS_PATH,
+    const useLocalBin = Boolean(flags.local);
+    const sharedTailArgs = [
       "proxy",
       "--policy",
       outFile,
@@ -199,10 +199,9 @@ async function main(): Promise<void> {
 
     const mcpConfig = {
       mcpServers: {
-        [`${preset}-${envTarget}-protected`]: {
-          command: process.execPath,
-          args: proxyArgs,
-        },
+        [`${preset}-${envTarget}-protected`]: useLocalBin
+          ? { command: process.execPath, args: [CLI_ABS_PATH, ...sharedTailArgs] }
+          : { command: "npx", args: ["-y", "aegis-mcp", ...sharedTailArgs] },
       },
     };
 
