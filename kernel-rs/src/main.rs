@@ -455,17 +455,248 @@ fn match_dollar_quote(chars: &[char], start: usize) -> Option<(usize, Option<usi
     Some((tlen, None))
 }
 
-/// Detect tautological WHERE clauses on UPDATE/DELETE such as `WHERE 1=1`, `WHERE true`, `WHERE 'a'='a'`,
-/// `WHERE id = id`, or `WHERE id = 1 OR 1=1`, while allowing ORM idioms like `WHERE 1=1 AND id = 1`.
-fn has_tautology_where(top_level: &str) -> bool {
-    let upper = top_level.to_ascii_uppercase();
-    // Locate top-level WHERE word
+#[derive(Clone, Copy)]
+struct BoolApprox {
+    taut: bool,
+    contra: bool,
+}
+
+/// Tokenize a normalized SQL WHERE fragment (after `scan_sql`) into uppercase lexical atoms.
+fn tokenize_where_expr(clause: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = clause.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '(' || ch == ')' || ch == ',' {
+            out.push(ch.to_string());
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && i + 1 < n && chars[i + 1] == '\'' {
+            out.push("''".to_string());
+            i += 2;
+            continue;
+        }
+        if ch == '$' && i + 1 < n && chars[i + 1].is_ascii_digit() {
+            let s = i;
+            i += 1;
+            while i < n && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(chars[s..i].iter().collect());
+            continue;
+        }
+        if ch == '?' {
+            out.push("?".to_string());
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let s = i;
+            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.' || chars[i] == '$') {
+                i += 1;
+            }
+            out.push(chars[s..i].iter().collect::<String>().to_ascii_uppercase());
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let s = i;
+            while i < n && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            out.push(chars[s..i].iter().collect());
+            continue;
+        }
+        if i + 2 < n && chars[i] == '<' && chars[i + 1] == '=' && chars[i + 2] == '>' {
+            out.push("<=>".to_string());
+            i += 3;
+            continue;
+        }
+        if i + 1 < n {
+            let two: String = chars[i..i + 2].iter().collect();
+            if two == "!=" || two == "<>" || two == "<=" || two == ">=" {
+                out.push(two);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(ch.to_string());
+        i += 1;
+    }
+    out
+}
+
+fn is_non_col_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "TRUE"
+            | "FALSE"
+            | "NULL"
+            | "IS"
+            | "NOT"
+            | "AND"
+            | "OR"
+            | "IN"
+            | "BINARY"
+            | "UNKNOWN"
+            | "LIKE"
+            | "ILIKE"
+            | "SIMILAR"
+            | "TO"
+            | "BETWEEN"
+            | "ESCAPE"
+            | "REGEXP"
+            | "RLIKE"
+            | "DIV"
+            | "MOD"
+            | "XOR"
+            | "_LIST_"
+    )
+}
+
+fn is_col_or_param_token(tok: &str) -> bool {
+    if tok == "?" || tok.starts_with('$') || tok == "_TUPLE_COL_" {
+        return true;
+    }
+    if tok == "_SUBQ_" || tok == "_LIST_" {
+        return false;
+    }
+    let first = tok.chars().next().unwrap_or('\0');
+    (first.is_ascii_alphabetic() || first == '_') && !is_non_col_keyword(tok)
+}
+
+/// Collapse non-boolean parentheses (subqueries `(SELECT ...)`, `IN (...)`, `EXISTS (...)`, function calls `COALESCE(a, b)`,
+/// tuples `(a, b)`, and single-token wrappers `("id")`) so remaining `(` / `)` are pure boolean grouping parentheses.
+fn normalize_where_tokens(raw: Vec<String>) -> Result<Vec<String>, ()> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == "(" {
+            let mut depth = 0i32;
+            let mut close = None;
+            let mut j = i;
+            while j < raw.len() {
+                if raw[j] == "(" {
+                    depth += 1;
+                } else if raw[j] == ")" {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let end = close.ok_or(())?;
+            let inner = &raw[i + 1..end];
+            if inner.is_empty() {
+                return Err(());
+            }
+
+            let first_inner = inner[0].as_str();
+            let prev = out.last().map(String::as_str).unwrap_or("");
+            let prev_is_func_or_pred = !prev.is_empty()
+                && (prev.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false))
+                && !matches!(prev, "AND" | "OR" | "NOT" | "WHERE");
+
+            if first_inner == "SELECT" || first_inner == "WITH" {
+                out.push("_SUBQ_".to_string());
+                i = end + 1;
+                continue;
+            }
+            if prev_is_func_or_pred {
+                if prev == "IN" || prev == "EXISTS" || prev == "ANY" || prev == "SOME" || prev == "ALL" {
+                    out.push("_LIST_".to_string());
+                } else {
+                    // Merge scalar function call `LOWER(email)` into a single deterministic identifier token
+                    let fn_name = out.pop().unwrap();
+                    let has_col = inner.iter().any(|t| is_col_or_param_token(t));
+                    let tag = if has_col {
+                        format!("_FN_{}_{}_", fn_name, inner.join("_"))
+                    } else {
+                        "''".to_string()
+                    };
+                    out.push(tag);
+                }
+                i = end + 1;
+                continue;
+            }
+            if inner.iter().any(|t| t == ",") {
+                let has_col = inner.iter().any(|t| is_col_or_param_token(t));
+                out.push(if has_col { "_TUPLE_COL_".to_string() } else { "_LIST_".to_string() });
+                i = end + 1;
+                continue;
+            }
+            if inner.len() == 1 {
+                out.push(inner[0].clone());
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(raw[i].clone());
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn eval_atomic_predicate(atom: &[String]) -> BoolApprox {
+    if atom.is_empty() {
+        return BoolApprox { taut: true, contra: false };
+    }
+    if atom.iter().any(|t| t == "EXISTS" || t == "_SUBQ_") {
+        if atom.len() == 3 && (atom[1] == "=" || atom[1] == "<=>") && atom[0] == atom[2] {
+            return BoolApprox { taut: true, contra: false };
+        }
+        return BoolApprox { taut: false, contra: false };
+    }
+    if atom.len() == 3 && (atom[1] == "=" || atom[1] == "<=>") && atom[0] == atom[2] {
+        return BoolApprox { taut: true, contra: false };
+    }
+    if atom.len() == 3 && (atom[1] == "!=" || atom[1] == "<>") && atom[0] == atom[2] {
+        return BoolApprox { taut: false, contra: true };
+    }
+    let has_col = atom.iter().any(|t| is_col_or_param_token(t));
+    if !has_col {
+        let joined = atom.join(" ");
+        if matches!(joined.as_str(), "FALSE" | "0" | "1 = 0" | "'' != ''" | "'' <> ''" | "NOT TRUE" | "NOT 1") {
+            return BoolApprox { taut: false, contra: true };
+        }
+        return BoolApprox { taut: true, contra: false };
+    }
+    BoolApprox { taut: false, contra: false }
+}
+
+/// Recursive Kleene 3-valued (`tautology` / `contradiction` / `contingent`) boolean evaluator over `OR`, `AND`, `NOT (...)`, and `(...)`.
+/// Accurately blocks `WHERE id = 1 OR (1 = 1)` and `WHERE NOT (id = 1 AND 1 = 0)` while allowing ORM `WHERE ("id" = 42)` and `WHERE (1=1) AND (id = 42)`.
+fn has_tautology_where(kw_safe: &str) -> bool {
+    let upper = kw_safe.to_ascii_uppercase();
     let bytes = upper.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    // 1. Locate top-level `WHERE` at parenthesis depth 0
+    let mut depth = 0i32;
     let mut where_end = None;
-    let mut idx = 0;
-    while idx + 5 <= bytes.len() {
-        if &bytes[idx..idx + 5] == b"WHERE" {
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'(' {
+            depth += 1;
+            idx += 1;
+            continue;
+        }
+        if bytes[idx] == b')' {
+            if depth > 0 {
+                depth -= 1;
+            }
+            idx += 1;
+            continue;
+        }
+        if depth == 0 && idx + 5 <= bytes.len() && &bytes[idx..idx + 5] == b"WHERE" {
             let l = idx == 0 || !is_word(bytes[idx - 1]);
             let r = idx + 5 == bytes.len() || !is_word(bytes[idx + 5]);
             if l && r {
@@ -476,123 +707,159 @@ fn has_tautology_where(top_level: &str) -> bool {
         idx += 1;
     }
     let Some(w_start) = where_end else { return false };
-    let mut clause = &upper[w_start..];
+    let rest = &upper[w_start..];
 
-    // Strip trailing ORDER BY / LIMIT / RETURNING / FOR clauses
-    for tail_kw in ["ORDER", "LIMIT", "RETURNING", "OFFSET"] {
-        let tb = clause.as_bytes();
-        let kw_b = tail_kw.as_bytes();
-        let mut p = 0;
-        while p + kw_b.len() <= tb.len() {
-            if &tb[p..p + kw_b.len()] == kw_b {
-                let l = p == 0 || !is_word(tb[p - 1]);
-                let r = p + kw_b.len() == tb.len() || !is_word(tb[p + kw_b.len()]);
-                if l && r {
-                    clause = &clause[..p];
-                    break;
-                }
+    // 2. Truncate at top-level (depth 0) trailing clauses (`ORDER`, `LIMIT`, `RETURNING`, `OFFSET`, `FOR`)
+    let rbytes = rest.as_bytes();
+    let mut clause_end = rbytes.len();
+    let mut d2 = 0i32;
+    let mut p = 0usize;
+    while p < rbytes.len() {
+        if rbytes[p] == b'(' {
+            d2 += 1;
+            p += 1;
+            continue;
+        }
+        if rbytes[p] == b')' {
+            if d2 > 0 {
+                d2 -= 1;
             }
             p += 1;
+            continue;
         }
+        if d2 == 0 {
+            for kw in ["ORDER", "LIMIT", "RETURNING", "OFFSET", "FOR"] {
+                let kb = kw.as_bytes();
+                if p + kb.len() <= rbytes.len() && &rbytes[p..p + kb.len()] == kb {
+                    let l = p == 0 || !is_word(rbytes[p - 1]);
+                    let r = p + kb.len() == rbytes.len() || !is_word(rbytes[p + kb.len()]);
+                    if l && r && p < clause_end {
+                        clause_end = p;
+                    }
+                }
+            }
+            if clause_end == p {
+                break;
+            }
+        }
+        p += 1;
     }
 
-    let trimmed = clause.trim();
+    let trimmed = rest[..clause_end].trim();
     if trimmed.is_empty() {
         return true;
     }
 
-    // Tokenize into words/placeholders/operators and split by top-level `OR`
-    let mut branches: Vec<Vec<String>> = vec![Vec::new()];
-    let cchars: Vec<char> = trimmed.chars().collect();
-    let mut c = 0;
-    while c < cchars.len() {
-        let ch = cchars[c];
-        if ch.is_whitespace() {
-            c += 1;
-            continue;
-        }
-        if ch == '\'' && c + 1 < cchars.len() && cchars[c + 1] == '\'' {
-            branches.last_mut().unwrap().push("''".to_string());
-            c += 2;
-            continue;
-        }
-        if ch == '$' && c + 1 < cchars.len() && cchars[c + 1].is_ascii_digit() {
-            let s = c;
-            c += 1;
-            while c < cchars.len() && cchars[c].is_ascii_digit() {
-                c += 1;
-            }
-            branches.last_mut().unwrap().push(cchars[s..c].iter().collect());
-            continue;
-        }
-        if ch == '?' {
-            branches.last_mut().unwrap().push("?".to_string());
-            c += 1;
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            let s = c;
-            while c < cchars.len() && (cchars[c].is_ascii_alphanumeric() || cchars[c] == '_' || cchars[c] == '.') {
-                c += 1;
-            }
-            let tok: String = cchars[s..c].iter().collect();
-            if tok == "OR" {
-                branches.push(Vec::new());
+    let raw_tokens = tokenize_where_expr(trimmed);
+    let Ok(mut tokens) = normalize_where_tokens(raw_tokens) else {
+        return true;
+    };
+    // Repeatedly unwrap single-token parens `( X )` -> `X` after function normalization
+    loop {
+        let mut changed = false;
+        let mut next_toks = Vec::with_capacity(tokens.len());
+        let mut k = 0usize;
+        while k < tokens.len() {
+            if k + 2 < tokens.len() && tokens[k] == "(" && tokens[k + 2] == ")" && tokens[k + 1] != "(" && tokens[k + 1] != ")" {
+                next_toks.push(tokens[k + 1].clone());
+                k += 3;
+                changed = true;
             } else {
-                branches.last_mut().unwrap().push(tok);
-            }
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let s = c;
-            while c < cchars.len() && (cchars[c].is_ascii_digit() || cchars[c] == '.') {
-                c += 1;
-            }
-            branches.last_mut().unwrap().push(cchars[s..c].iter().collect());
-            continue;
-        }
-        if c + 1 < cchars.len() {
-            let two: String = cchars[c..c + 2].iter().collect();
-            if two == "!=" || two == "<>" || two == "<=" || two == ">=" {
-                branches.last_mut().unwrap().push(two);
-                c += 2;
-                continue;
+                next_toks.push(tokens[k].clone());
+                k += 1;
             }
         }
-        branches.last_mut().unwrap().push(ch.to_string());
-        c += 1;
+        tokens = next_toks;
+        if !changed {
+            break;
+        }
     }
 
-    let non_col_words = ["TRUE", "FALSE", "NULL", "IS", "NOT", "AND", "BINARY", "UNKNOWN"];
-    for br in &branches {
-        if br.is_empty() {
-            continue;
-        }
-        // Explicitly allow `WHERE FALSE` / `WHERE 0` / `WHERE 1=0` no-op filters? No — check if branch has any column/param reference or EXISTS
-        if br.iter().any(|t| t == "EXISTS") {
-            continue;
-        }
-        let has_col_or_param = br.iter().any(|t| {
-            if t == "?" || t.starts_with('$') {
-                return true;
+    struct Parser<'a> {
+        toks: &'a [String],
+        pos: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn parse_or(&mut self) -> Result<BoolApprox, ()> {
+            let mut left = self.parse_and()?;
+            while self.pos < self.toks.len() && self.toks[self.pos] == "OR" {
+                self.pos += 1;
+                let right = self.parse_and()?;
+                left = BoolApprox {
+                    taut: left.taut || right.taut,
+                    contra: left.contra && right.contra,
+                };
             }
-            let first = t.chars().next().unwrap_or('\0');
-            (first.is_ascii_alphabetic() || first == '_') && !non_col_words.contains(&t.as_str())
-        });
-        if !has_col_or_param {
-            // Pure constant branch (e.g. `1 = 1`, `TRUE`, `'' = ''`, `1`, `NOT FALSE`, `NULL IS NULL`)
-            // Only exempt explicit constant-false no-ops (`FALSE`, `0`, `1 = 0`)
-            let joined = br.join(" ");
-            if joined != "FALSE" && joined != "0" && joined != "1 = 0" {
-                return true;
-            }
+            Ok(left)
         }
-        // Self-equality tautology: `<col> = <col>` (3 tokens where lhs == rhs)
-        if br.len() == 3 && br[1] == "=" && br[0] == br[2] {
-            return true;
+        fn parse_and(&mut self) -> Result<BoolApprox, ()> {
+            let mut left = self.parse_factor()?;
+            while self.pos < self.toks.len() && self.toks[self.pos] == "AND" {
+                self.pos += 1;
+                let right = self.parse_factor()?;
+                left = BoolApprox {
+                    taut: left.taut && right.taut,
+                    contra: left.contra || right.contra,
+                };
+            }
+            Ok(left)
+        }
+        fn parse_factor(&mut self) -> Result<BoolApprox, ()> {
+            if self.pos >= self.toks.len() {
+                return Err(());
+            }
+            if self.toks[self.pos] == "NOT" && self.pos + 1 < self.toks.len() && self.toks[self.pos + 1] == "(" {
+                self.pos += 2;
+                let inner = self.parse_or()?;
+                if self.pos >= self.toks.len() || self.toks[self.pos] != ")" {
+                    return Err(());
+                }
+                self.pos += 1;
+                return Ok(BoolApprox {
+                    taut: inner.contra,
+                    contra: inner.taut,
+                });
+            }
+            if self.toks[self.pos] == "(" {
+                self.pos += 1;
+                let inner = self.parse_or()?;
+                if self.pos >= self.toks.len() || self.toks[self.pos] != ")" {
+                    return Err(());
+                }
+                self.pos += 1;
+                return Ok(inner);
+            }
+            let start = self.pos;
+            let mut between_pending = false;
+            while self.pos < self.toks.len() {
+                let t = self.toks[self.pos].as_str();
+                if t == ")" || t == "OR" {
+                    break;
+                }
+                if t == "BETWEEN" {
+                    between_pending = true;
+                } else if t == "AND" {
+                    if between_pending {
+                        between_pending = false;
+                        self.pos += 1;
+                        continue;
+                    }
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos == start {
+                return Err(());
+            }
+            Ok(eval_atomic_predicate(&self.toks[start..self.pos]))
         }
     }
-    false
+
+    let mut parser = Parser { toks: &tokens, pos: 0 };
+    match parser.parse_or() {
+        Ok(res) if parser.pos == tokens.len() => res.taut,
+        _ => true, // Fail-closed on malformed/unbalanced boolean structure
+    }
 }
 
 fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, String), (&'static str, &'static str)> {
@@ -921,7 +1188,7 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
     if (lead == "UPDATE" || lead == "DELETE") && !contains_word_ci(&top_level, "WHERE") {
         return deny("SQL_MISSING_WHERE", format!("{} requires a top-level WHERE clause", lead));
     }
-    if (lead == "UPDATE" || lead == "DELETE") && has_tautology_where(&top_level) {
+    if (lead == "UPDATE" || lead == "DELETE") && has_tautology_where(&kw_safe) {
         return deny(
             "SQL_TAUTOLOGY_WHERE",
             format!("{} contains a tautological WHERE clause (e.g. WHERE 1=1 or OR true)", lead),
@@ -929,6 +1196,78 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
     }
 
     allow("SQL_TEST_DML_ALLOW", format!("Guarded {} allowed on env=\"{}\"", lead, env), true)
+}
+
+fn has_mongo_proto_pollution(cleaned: &str) -> bool {
+    if cleaned.contains("__proto__") {
+        return true;
+    }
+    // Block `constructor` / `prototype` when used as an object key (`"constructor":` / `constructor:`)
+    // or property/bracket access (`.constructor`, `["prototype"]`), without false-positiving string values like `{ title: "UI prototype" }`.
+    let bytes = cleaned.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    for kw in [b"constructor".as_slice(), b"prototype".as_slice()] {
+        let mut i = 0usize;
+        while i + kw.len() <= bytes.len() {
+            if &bytes[i..i + kw.len()] == kw {
+                let left_word = i > 0 && is_ident(bytes[i - 1]);
+                let right_word = i + kw.len() < bytes.len() && is_ident(bytes[i + kw.len()]);
+                if !left_word && !right_word {
+                    // Check preceding non-whitespace char (ignoring surrounding quote)
+                    let mut l = i;
+                    let quoted = l > 0 && (bytes[l - 1] == b'"' || bytes[l - 1] == b'\'');
+                    if quoted {
+                        l -= 1;
+                    }
+                    while l > 0 && bytes[l - 1].is_ascii_whitespace() {
+                        l -= 1;
+                    }
+                    let prev_ch = if l > 0 { bytes[l - 1] } else { 0 };
+
+                    // Check following non-whitespace char (ignoring closing quote)
+                    let mut r = i + kw.len();
+                    if quoted && r < bytes.len() && (bytes[r] == b'"' || bytes[r] == b'\'') {
+                        r += 1;
+                    }
+                    while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                        r += 1;
+                    }
+                    let next_ch = if r < bytes.len() { bytes[r] } else { 0 };
+
+                    if (!quoted && prev_ch == b'.')
+                        || (quoted && prev_ch == b'[' && next_ch == b']')
+                        || next_ch == b':'
+                        || (!quoted && next_ch == b'(')
+                    {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn contains_mongo_op_ci(lower_haystack: &str, lower_op: &str) -> bool {
+    let hb = lower_haystack.as_bytes();
+    let ob = lower_op.as_bytes();
+    if hb.len() < ob.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i + ob.len() <= hb.len() {
+        if &hb[i..i + ob.len()] == ob {
+            let prev_ok = i == 0 || matches!(hb[i - 1], b'"' | b'\'' | b'{' | b',' | b' ' | b'\t' | b'\n' | b'\r');
+            let next_ok = i + ob.len() == hb.len() || !is_ident(hb[i + ob.len()]);
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn strip_js_comments(src: &str) -> String {
@@ -997,13 +1336,13 @@ fn evaluate_mongo(env: &str, mode: &str, stmt: &str) -> Decision {
     {
         return allow("MONGO_LIST_ALLOW", format!("Listing collections allowed on env=\"{}\"", env), false);
     }
-    for bad in ["__proto__", "constructor", "prototype"] {
-        if cleaned.contains(bad) {
-            return deny("MONGO_PROTO_POLLUTION", format!("Forbidden prototype key: {}", bad));
-        }
+    if has_mongo_proto_pollution(&cleaned) {
+        return deny("MONGO_PROTO_POLLUTION", "Forbidden prototype pollution key or property access detected");
     }
-    for op in ["$where", "$function", "$accumulator", "$eval", "$out", "$merge", "$killOp", "$currentOp"] {
-        if cleaned.contains(op) {
+    for op in [
+        "$where", "$function", "$accumulator", "$eval", "$out", "$merge", "$killop", "$currentop", "$killcursors",
+    ] {
+        if contains_mongo_op_ci(&lower_raw, op) {
             return deny("MONGO_BANNED_OP", format!("Forbidden MongoDB operator: {}", op));
         }
     }

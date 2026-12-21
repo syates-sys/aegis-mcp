@@ -100,17 +100,27 @@ function mergeNativeAndTsDecision(
   nativeRes: NativeKernelOutput,
 ): EvaluationDecision & { kernel: string } {
   if (nativeRes.decision !== "ALLOW") {
-    return {
-      decision: "DENY",
-      ruleId: nativeRes.ruleId || "KERNEL_NON_ALLOW",
-      reason: nativeRes.reason || `Native kernel returned non-ALLOW decision: ${String(nativeRes.decision)}`,
-      env: envKey,
-      protocol: req.protocol,
-      isMutation: false,
-      requireReadAfterWrite: false,
-      sessionReadOnly: envCfg.sessionReadOnly ?? true,
-      kernel: nativeRes.kernel || "rust-native",
-    };
+    // Respect explicit non-prod policy opt-outs in aegis.yaml (never permitted in strict_read_only!)
+    const optedOutInGuardedCrud =
+      envCfg.mode === "guarded_crud" &&
+      ((nativeRes.ruleId === "SQL_MISSING_WHERE" && envCfg.requireWhereOnSqlMutation === false) ||
+        (nativeRes.ruleId === "SQL_TAUTOLOGY_WHERE" && envCfg.blockTautologyWhere === false) ||
+        ((nativeRes.ruleId === "SQL_DDL_BLOCKED" || nativeRes.ruleId === "SQL_FORBIDDEN_LEAD") && envCfg.blockDdl === false) ||
+        (nativeRes.ruleId === "MONGO_EMPTY_MANY_FILTER" && envCfg.requireNonEmptyFilterOnMongoMany === false));
+
+    if (!optedOutInGuardedCrud) {
+      return {
+        decision: "DENY",
+        ruleId: nativeRes.ruleId || "KERNEL_NON_ALLOW",
+        reason: nativeRes.reason || `Native kernel returned non-ALLOW decision: ${String(nativeRes.decision)}`,
+        env: envKey,
+        protocol: req.protocol,
+        isMutation: false,
+        requireReadAfterWrite: false,
+        sessionReadOnly: envCfg.sessionReadOnly ?? true,
+        kernel: nativeRes.kernel || "rust-native",
+      };
+    }
   }
   const tsDecision = evaluateStatement(req, policy);
   return {

@@ -91,25 +91,25 @@ npx -y @syates-sys/aegis-mcp doctor
 }
 ```
 
-### 2. 常用 CLI 命令
+### 2. 常用 CLI 命令（支持免安装 `npx` 或 `npm i -g @syates-sys/aegis-mcp` 后直接运行 `aegis`）
 
 ```bash
-# 使用原生 Rust 策略内核评估单条语句
-node dist/src/cli.js eval --env prod --proto sql "DELETE FROM users WHERE id = 1"
-node dist/src/cli.js eval --env test --proto sql "UPDATE users SET status = 1 WHERE id = 1"
+# 使用常驻原生 Rust 策略内核评估单条语句
+npx -y @syates-sys/aegis-mcp eval --env prod --proto sql "DELETE FROM users WHERE id = 1"
+npx -y @syates-sys/aegis-mcp eval --env test --proto sql "UPDATE users SET status = 1 WHERE id = 1"
+
+# 启动本地暗黑模式 Hold-and-Resume 安全审批控制台（127.0.0.1:17890）
+npx -y @syates-sys/aegis-mcp dashboard --port 17890
 
 # 查看与审批高危操作工单
-node dist/src/cli.js approvals
-node dist/src/cli.js approve apv_xxxxxxxxxxxx --by sean
-
-# 启动本地 Hold-and-Resume 安全审批控制台
-node dist/src/cli.js dashboard --port 17890
+npx -y @syates-sys/aegis-mcp approvals
+npx -y @syates-sys/aegis-mcp approve apv_xxxxxxxxxxxx --by sean
 
 # 一键实测飞书 / Lark / Slack Webhook 告警连通性与签名配置
-node dist/src/cli.js test-webhook
+npx -y @syates-sys/aegis-mcp test-webhook
 
 # 校验 SHA-256 审计账本完整性（检测是否被人为篡改）
-node dist/src/cli.js audit --verify
+npx -y @syates-sys/aegis-mcp audit --verify
 ```
 
 ### 3. 替换形式化验证内核（Verus / Rattle）

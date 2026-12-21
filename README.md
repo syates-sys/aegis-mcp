@@ -89,25 +89,25 @@ npx -y @syates-sys/aegis-mcp doctor
 }
 ```
 
-### 2. CLI Reference
+### 2. CLI Reference (`npx` or global `npm i -g @syates-sys/aegis-mcp`)
 
 ```bash
-# Deterministic policy evaluation (backed by native Rust kernel)
-node dist/src/cli.js eval --env prod --proto sql "DELETE FROM users WHERE id = 1"
-node dist/src/cli.js eval --env test --proto sql "UPDATE users SET status = 1 WHERE id = 1"
+# Deterministic policy evaluation (backed by native Rust kernel daemon)
+npx -y @syates-sys/aegis-mcp eval --env prod --proto sql "DELETE FROM users WHERE id = 1"
+npx -y @syates-sys/aegis-mcp eval --env test --proto sql "UPDATE users SET status = 1 WHERE id = 1"
 
-# Manage cryptographic approval tickets
-node dist/src/cli.js approvals
-node dist/src/cli.js approve apv_xxxxxxxxxxxx --by sean
+# Launch local dark-mode Hold-and-Resume Security Console (127.0.0.1:17890)
+npx -y @syates-sys/aegis-mcp dashboard --port 17890
 
-# Launch local Hold-and-Resume Security Console
-node dist/src/cli.js dashboard --port 17890
+# Manage cryptographic single-use approval tickets
+npx -y @syates-sys/aegis-mcp approvals
+npx -y @syates-sys/aegis-mcp approve apv_xxxxxxxxxxxx --by sean
 
 # Send a live connectivity self-test to configured Lark/Feishu/Slack webhooks
-node dist/src/cli.js test-webhook
+npx -y @syates-sys/aegis-mcp test-webhook
 
 # Verify SHA-256 hash-chained audit ledger integrity
-node dist/src/cli.js audit --verify
+npx -y @syates-sys/aegis-mcp audit --verify
 ```
 
 ### 3. Swapping in a Formally Verified Kernel (Verus / Rattle)

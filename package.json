@@ -1,6 +1,7 @@
 {
   "name": "@syates-sys/aegis-mcp",
-  "version": "0.5.1",
+  "version": "0.5.2",
+  "mcpName": "io.github.syates-sys/aegis-mcp",
   "publishConfig": {
     "access": "public"
   },
@@ -33,6 +34,7 @@
     "assets/**",
     "policy.example.yaml",
     "policy.example.json",
+    "server.json",
     "kernel-rs/Cargo.toml",
     "kernel-rs/Cargo.lock",
     "kernel-rs/src/**",
@@ -55,8 +57,8 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
     "verify": "npm run typecheck && npm test",
-    "verify:all": "npm run test:kernel && npm run build:kernel && npm run verify",
-    "stage:prebuild": "node -e \"const fs=require('fs'),p=require('path');const ext=process.platform==='win32'?'.exe':'';const src=p.join('kernel-rs','target','release','aegis-kernel'+ext);const dst=p.join('prebuilds','aegis-kernel-'+process.platform+'-'+process.arch+ext);if(fs.existsSync(src)&&!fs.existsSync(dst)){fs.mkdirSync('prebuilds',{recursive:true});fs.copyFileSync(src,dst);if(process.platform!=='win32')fs.chmodSync(dst,0o755);}\"",
+    "verify:all": "npm run test:kernel && npm run build:kernel && npm run stage:prebuild && npm run verify",
+    "stage:prebuild": "node -e \"const fs=require('fs'),p=require('path');const ext=process.platform==='win32'?'.exe':'';const src=p.join('kernel-rs','target','release','aegis-kernel'+ext);const dst=p.join('prebuilds','aegis-kernel-'+process.platform+'-'+process.arch+ext);if(fs.existsSync(src)){fs.mkdirSync('prebuilds',{recursive:true});fs.copyFileSync(src,dst);if(process.platform!=='win32')fs.chmodSync(dst,0o755);}\"",
     "prepack": "npm run build && npm run stage:prebuild"
   },
   "devDependencies": {

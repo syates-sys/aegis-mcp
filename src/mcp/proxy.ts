@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { ApprovalManager } from "../approval/manager.js";
@@ -9,6 +8,7 @@ import type { FirewallProtocol } from "../policy/types.js";
 import { redactStructuredText } from "../security/redactor.js";
 import { extractMcpToolStatements } from "./extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
+import { spawnDownstreamMcp } from "./spawn-downstream.js";
 
 export type DownstreamFraming = "auto" | "newline" | "content-length";
 
@@ -51,10 +51,7 @@ export function startMcpSecurityProxy(opts: {
   const ledger = new AuditLedger(auditPath);
   const approvals = new ApprovalManager(approvalsPath);
 
-  const child = spawn(opts.downstreamCmd, opts.downstreamArgs, {
-    stdio: ["pipe", "pipe", "inherit"],
-    env: process.env,
-  });
+  const child = spawnDownstreamMcp(opts.downstreamCmd, opts.downstreamArgs, process.env);
 
   const MAX_PENDING = 2048;
   const DEFAULT_REDACT_FIELDS = ["password", "passwd", "token", "secret", "api_key", "phone", "mobile", "ssn", "credit_card"];

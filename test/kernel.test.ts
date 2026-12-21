@@ -15,6 +15,7 @@ import { evaluateStatement } from "../src/kernel/evaluator.js";
 import { MutationRateLimiter } from "../src/kernel/rate-limiter.js";
 import { extractMcpToolStatements } from "../src/mcp/extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "../src/mcp/framing.js";
+import { buildWin32CmdInvocation } from "../src/mcp/spawn-downstream.js";
 import { DEFAULT_POLICY, parsePolicyFile, PolicyStore } from "../src/policy/loader.js";
 import { compileSafePolicyRegex } from "../src/policy/safe-regex.js";
 import type { FirewallPolicy } from "../src/policy/types.js";
@@ -1655,4 +1656,74 @@ test("v0.4.1 Audit: PG double-quoted system tables/ORM columns, Redis quote pari
     await new Promise<void>((r) => dash.server.close(() => r()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v0.5.2 Deep Audit: Kleene parenthesized WHERE analyzer, ORM parens, Mongo string values, Windows npx shim, and --version", async () => {
+  const cases: Array<{ env: "prod" | "test"; proto: "sql" | "mongo"; stmt: string; expected: "ALLOW" | "DENY" }> = [
+    // 1. Critical parenthesized tautology bypasses -> MUST BE DENIED in BOTH Rust and TS!
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE id = 42 OR (1 = 1)", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET role = 'admin' WHERE (id = 1 OR (2 = 2))", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE (1 = 1) AND (2 = 2)", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE NOT (1 = 0)", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE NOT (id = 1 AND 1 = 0)", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: 'DELETE FROM "users" WHERE ("id") = ("id")', expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE 1 IN (1, 2, 3)", expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE LOWER(email) = LOWER(email)", expected: "DENY" },
+    // 2. Standard ORM parenthesized WHERE idioms (Prisma / Drizzle / Hibernate / TypeORM) -> MUST BE ALLOWED!
+    { env: "test", proto: "sql", stmt: 'UPDATE "users" SET "status" = 1 WHERE ("id" = 42)', expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: 'DELETE FROM "users" WHERE ("id" = 42 AND "tenant_id" = 7)', expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 1 WHERE (1 = 1) AND (id = 42)", expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 1 WHERE NOT (id = 42)", expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM users WHERE id IN (10, 20, 30)", expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = 1 WHERE created_at BETWEEN 100 AND 200", expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "UPDATE users SET status = (SELECT v FROM cfg WHERE 1 = 1) WHERE (id = 42) LIMIT 1", expected: "ALLOW" },
+    // 3. MongoDB string values containing English words "prototype"/"constructor" allowed, while real keys/accesses & uppercase $WHERE blocked!
+    { env: "prod", proto: "mongo", stmt: 'db.articles.find({ title: "New UI prototype v2", role: "constructor" })', expected: "ALLOW" },
+    { env: "prod", proto: "mongo", stmt: 'db.articles.find({ "constructor": "x" })', expected: "DENY" },
+    { env: "prod", proto: "mongo", stmt: 'db.articles.find({ "$WHERE": "1==1" })', expected: "DENY" },
+    { env: "prod", proto: "mongo", stmt: 'db.articles.aggregate([{ "$OUT": "pwned" }])', expected: "DENY" },
+  ];
+
+  for (const c of cases) {
+    const rs = await evaluateWithKernelAsync({ env: c.env, protocol: c.proto, statement: c.stmt }, DEFAULT_POLICY);
+    const ts = evaluateStatement({ env: c.env, protocol: c.proto, statement: c.stmt }, DEFAULT_POLICY);
+    assert.equal(rs.kernel, "rust-native");
+    assert.equal(rs.decision, c.expected, `Rust mismatch for [${c.stmt}]: got ${rs.decision} (${rs.ruleId})`);
+    assert.equal(ts.decision, c.expected, `TS mismatch for [${c.stmt}]: got ${ts.decision} (${ts.ruleId})`);
+  }
+
+  // 4. Policy opt-out in guarded_crud (`blockTautologyWhere: false`) is respected through Rust bridge (never on prod!)
+  const relaxedTestPolicy: FirewallPolicy = {
+    ...DEFAULT_POLICY,
+    environments: {
+      ...DEFAULT_POLICY.environments,
+      test: { ...DEFAULT_POLICY.environments.test, blockTautologyWhere: false },
+    },
+  };
+  const optOutRes = await evaluateWithKernelAsync(
+    { env: "test", protocol: "sql", statement: "DELETE FROM users WHERE 1 = 1" },
+    relaxedTestPolicy,
+  );
+  assert.equal(optOutRes.decision, "ALLOW");
+
+  // 5. Windows CVE-2024-27980-safe `.cmd` / `npx` invocation builder escapes `&`, `%`, and `"` safely
+  assert.equal(buildWin32CmdInvocation("node", ["server.js"]), null);
+  const winNpx = buildWin32CmdInvocation("npx", ["-y", "@modelcontextprotocol/server-postgres", "postgresql://u:p@h/db?a=1&b=%PATH%"], "C:\\Windows\\System32\\cmd.exe");
+  assert.ok(winNpx);
+  assert.equal(winNpx.file, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(winNpx.windowsVerbatimArguments, true);
+  assert.match(winNpx.args[3], /npx\.cmd/);
+  assert.match(winNpx.args[3], /\^&/);
+  assert.match(winNpx.args[3], /\^%PATH\^%/);
+
+  // 6. `aegis --version` exits 0 with current package version
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+  const verOut = await new Promise<{ code: number | null; out: string }>((resolve) => {
+    let out = "";
+    const p = spawn(process.execPath, [cliPath, "--version"], { stdio: ["ignore", "pipe", "pipe"] });
+    p.stdout.on("data", (c: Buffer) => (out += c.toString("utf8")));
+    p.on("close", (code) => resolve({ code, out: out.trim() }));
+  });
+  assert.equal(verOut.code, 0);
+  assert.equal(verOut.out, "0.5.2");
 });

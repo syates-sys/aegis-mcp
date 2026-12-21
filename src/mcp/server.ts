@@ -3,13 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { ApprovalManager } from "../approval/manager.js";
 import { AuditLedger } from "../audit/ledger.js";
-import { evaluateWithKernel } from "../kernel/bridge.js";
+import { evaluateWithKernel, evaluateWithKernelAsync } from "../kernel/bridge.js";
 import { PolicyStore } from "../policy/loader.js";
-import type { FirewallProtocol } from "../policy/types.js";
+import type { EvaluationDecision, FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-const SERVER_VERSION = "0.5.1";
+export const SERVER_VERSION = "0.5.2";
 
 const TOOLS = [
   {
@@ -82,79 +82,77 @@ export function createFirewallRuntime(
   const ledger = new AuditLedger(auditPath);
   const approvals = new ApprovalManager(approvalsPath);
 
-  const handleToolCall = (name: string, args: Record<string, unknown>) => {
-    const policy = policyStore.get();
-    if (name === "firewall_evaluate") {
-      const t0 = Date.now();
-      const env = String(args.env ?? "");
-      const protocol = String(args.protocol ?? "") as FirewallProtocol;
-      const statement = String(args.statement ?? "");
-      const db = args.db ? String(args.db) : undefined;
-      const actor = args.actor ? String(args.actor) : undefined;
-      const role = args.role ? String(args.role) : undefined;
-      const approvalId =
-        typeof args.approvalId === "string"
-          ? args.approvalId.trim()
-          : typeof args._aegisApprovalId === "string"
-            ? args._aegisApprovalId.trim()
-            : undefined;
+  const finalizeEvaluateDecision = (
+    decision: EvaluationDecision & { kernel: string },
+    args: Record<string, unknown>,
+    t0: number,
+  ) => {
+    const statement = String(args.statement ?? "");
+    const actor = args.actor ? String(args.actor) : undefined;
+    const approvalId =
+      typeof args.approvalId === "string"
+        ? args.approvalId.trim()
+        : typeof args._aegisApprovalId === "string"
+          ? args._aegisApprovalId.trim()
+          : undefined;
 
-      const decision = evaluateWithKernel({ env, protocol, statement, db, actor, role }, policy, opts.kernelBinPath);
-      if (decision.decision === "REQUIRE_APPROVAL") {
-        if (approvalId) {
-          const consumed = approvals.verifyAndConsume(approvalId, {
-            env: decision.env,
-            protocol: decision.protocol,
-            statement,
-          });
-          if (consumed.ok) {
-            const approved = {
-              ...decision,
-              decision: "ALLOW" as const,
-              ruleId: "APPROVED_BY_HUMAN",
-              reason: `Approved via ticket ${consumed.ticket.id} by ${consumed.ticket.decidedBy || "admin"}`,
-            };
-            const audit = ledger.append({ actor, statement, result: approved, durationMs: Date.now() - t0 });
-            return {
-              isError: false,
-              text: JSON.stringify({ ...approved, ticketId: consumed.ticket.id, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
-            };
-          }
-          const denied = {
-            ...decision,
-            decision: "DENY" as const,
-            ruleId: "APPROVAL_INVALID",
-            reason: consumed.reason,
-          };
-          const audit = ledger.append({ actor, statement, result: denied, durationMs: Date.now() - t0 });
-          return {
-            isError: true,
-            text: JSON.stringify({ ...denied, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
-          };
-        }
-
-        const ticket = approvals.createTicket({
-          actor: actor || "firewall-evaluate",
+    if (decision.decision === "REQUIRE_APPROVAL") {
+      if (approvalId) {
+        const consumed = approvals.verifyAndConsume(approvalId, {
           env: decision.env,
           protocol: decision.protocol,
           statement,
-          ruleId: decision.ruleId,
-          reason: decision.reason,
         });
-        const audit = ledger.append({ actor, statement, result: decision, durationMs: Date.now() - t0 });
+        if (consumed.ok) {
+          const approved = {
+            ...decision,
+            decision: "ALLOW" as const,
+            ruleId: "APPROVED_BY_HUMAN",
+            reason: `Approved via ticket ${consumed.ticket.id} by ${consumed.ticket.decidedBy || "admin"}`,
+          };
+          const audit = ledger.append({ actor, statement, result: approved, durationMs: Date.now() - t0 });
+          return {
+            isError: false,
+            text: JSON.stringify({ ...approved, ticketId: consumed.ticket.id, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+          };
+        }
+        const denied = {
+          ...decision,
+          decision: "DENY" as const,
+          ruleId: "APPROVAL_INVALID",
+          reason: consumed.reason,
+        };
+        const audit = ledger.append({ actor, statement, result: denied, durationMs: Date.now() - t0 });
         return {
-          isError: false,
-          text: JSON.stringify({ ...decision, ticketId: ticket.id, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+          isError: true,
+          text: JSON.stringify({ ...denied, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
         };
       }
 
+      const ticket = approvals.createTicket({
+        actor: actor || "firewall-evaluate",
+        env: decision.env,
+        protocol: decision.protocol,
+        statement,
+        ruleId: decision.ruleId,
+        reason: decision.reason,
+      });
       const audit = ledger.append({ actor, statement, result: decision, durationMs: Date.now() - t0 });
       return {
-        isError: decision.decision === "DENY",
-        text: JSON.stringify({ ...decision, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+        isError: false,
+        text: JSON.stringify({ ...decision, ticketId: ticket.id, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
       };
     }
 
+    const audit = ledger.append({ actor, statement, result: decision, durationMs: Date.now() - t0 });
+    return {
+      isError: decision.decision === "DENY",
+      text: JSON.stringify({ ...decision, auditSeq: audit.seq, auditHash: audit.entryHash }, null, 2),
+    };
+  };
+
+  const handleNonEvalTool = (name: string, args: Record<string, unknown>) => {
+    const policy = policyStore.get();
     if (name === "firewall_redact") {
       const env = String(args.env ?? "").trim().toLowerCase();
       const envCfg = policy.environments[env];
@@ -183,7 +181,49 @@ export function createFirewallRuntime(
     throw new Error(`Unknown tool: ${name}`);
   };
 
-  return { policyStore, ledger, approvals, handleToolCall };
+  const handleToolCall = (name: string, args: Record<string, unknown>) => {
+    if (name === "firewall_evaluate") {
+      const policy = policyStore.get();
+      const t0 = Date.now();
+      const decision = evaluateWithKernel(
+        {
+          env: String(args.env ?? ""),
+          protocol: String(args.protocol ?? "") as FirewallProtocol,
+          statement: String(args.statement ?? ""),
+          db: args.db ? String(args.db) : undefined,
+          actor: args.actor ? String(args.actor) : undefined,
+          role: args.role ? String(args.role) : undefined,
+        },
+        policy,
+        opts.kernelBinPath,
+      );
+      return finalizeEvaluateDecision(decision, args, t0);
+    }
+    return handleNonEvalTool(name, args);
+  };
+
+  const handleToolCallAsync = async (name: string, args: Record<string, unknown>) => {
+    if (name === "firewall_evaluate") {
+      const policy = policyStore.get();
+      const t0 = Date.now();
+      const decision = await evaluateWithKernelAsync(
+        {
+          env: String(args.env ?? ""),
+          protocol: String(args.protocol ?? "") as FirewallProtocol,
+          statement: String(args.statement ?? ""),
+          db: args.db ? String(args.db) : undefined,
+          actor: args.actor ? String(args.actor) : undefined,
+          role: args.role ? String(args.role) : undefined,
+        },
+        policy,
+        opts.kernelBinPath,
+      );
+      return finalizeEvaluateDecision(decision, args, t0);
+    }
+    return handleNonEvalTool(name, args);
+  };
+
+  return { policyStore, ledger, approvals, handleToolCall, handleToolCallAsync };
 }
 
 export function startMcpStdioServer(
@@ -206,7 +246,17 @@ export function startMcpStdioServer(
     }
   });
 
-  const framer = new JsonRpcStreamFramer((line, useContentLength) => {
+  let stdinEnded = false;
+  let inFlight = 0;
+  const maybeFlushOnEnd = () => {
+    if (stdinEnded && inFlight === 0) {
+      void runtime.approvals.flushWebhooks();
+    }
+  };
+
+  // Serialize frame handling via promise chain so in-order JSON-RPC responses are preserved while staying 100% async!
+  let chain = Promise.resolve();
+  const handleLineAsync = async (line: string, useContentLength: boolean): Promise<void> => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -282,7 +332,7 @@ export function startMcpStdioServer(
       const name = String(req.params.name || "");
       const args = (rawArgs ?? {}) as Record<string, unknown>;
       try {
-        const res = runtime.handleToolCall(name, args);
+        const res = await runtime.handleToolCallAsync(name, args);
         send(
           {
             jsonrpc: "2.0",
@@ -310,12 +360,23 @@ export function startMcpStdioServer(
       { jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `Method not found: ${String(req.method)}` } },
       useContentLength,
     );
+  };
+
+  const framer = new JsonRpcStreamFramer((line, useContentLength) => {
+    inFlight++;
+    chain = chain
+      .then(() => handleLineAsync(line, useContentLength))
+      .finally(() => {
+        inFlight--;
+        maybeFlushOnEnd();
+      });
   });
 
   process.stdin.on("data", (chunk: Buffer) => framer.push(chunk));
   process.stdin.on("end", () => {
     framer.end();
-    void runtime.approvals.flushWebhooks();
+    stdinEnded = true;
+    maybeFlushOnEnd();
   });
 }
 

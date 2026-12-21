@@ -223,47 +223,276 @@ function matchDollarQuote(s: string, start: number): { matched: false } | { matc
   return { matched: true, end: closeIdx === -1 ? null : closeIdx + tag.length };
 }
 
-function hasTautologyWhere(topLevel: string): boolean {
-  const m = topLevel.match(/\bWHERE\b([\s\S]*)$/i);
-  if (!m) return false;
-  let clause = m[1];
-  const tailMatch = clause.match(/\b(?:ORDER|LIMIT|RETURNING|OFFSET)\b/i);
-  if (tailMatch && tailMatch.index !== undefined) {
-    clause = clause.slice(0, tailMatch.index);
-  }
-  const trimmed = clause.trim();
-  if (!trimmed) return true;
+interface BoolApprox {
+  taut: boolean;
+  contra: boolean;
+}
 
-  const tokenRe = /''|\$[0-9]+|\?|[A-Za-z_][A-Za-z0-9_.]*|[0-9]+(?:\.[0-9]+)?|!=|<>|<=|>=|\S/g;
-  const rawTokens = trimmed.toUpperCase().match(tokenRe) ?? [];
-  const branches: string[][] = [[]];
-  for (const tok of rawTokens) {
-    if (tok === "OR") {
-      branches.push([]);
-    } else {
-      branches[branches.length - 1].push(tok);
-    }
-  }
+const NON_COL_WHERE_WORDS = new Set([
+  "TRUE",
+  "FALSE",
+  "NULL",
+  "IS",
+  "NOT",
+  "AND",
+  "OR",
+  "IN",
+  "BINARY",
+  "UNKNOWN",
+  "LIKE",
+  "ILIKE",
+  "SIMILAR",
+  "TO",
+  "BETWEEN",
+  "ESCAPE",
+  "REGEXP",
+  "RLIKE",
+  "DIV",
+  "MOD",
+  "XOR",
+  "_LIST_",
+]);
 
-  const nonColWords = new Set(["TRUE", "FALSE", "NULL", "IS", "NOT", "AND", "BINARY", "UNKNOWN"]);
-  for (const br of branches) {
-    if (br.length === 0) continue;
-    if (br.includes("EXISTS")) continue;
-    const hasColOrParam = br.some((t) => {
-      if (t === "?" || t.startsWith("$")) return true;
-      return /^[A-Za-z_]/.test(t) && !nonColWords.has(t);
-    });
-    if (!hasColOrParam) {
-      const joined = br.join(" ");
-      if (joined !== "FALSE" && joined !== "0" && joined !== "1 = 0") {
-        return true;
+function isColOrParamWhereToken(tok: string): boolean {
+  if (tok === "?" || tok.startsWith("$") || tok === "_TUPLE_COL_") return true;
+  if (tok === "_SUBQ_" || tok === "_LIST_") return false;
+  return /^[A-Z_]/.test(tok) && !NON_COL_WHERE_WORDS.has(tok);
+}
+
+function normalizeWhereTokens(raw: string[]): string[] | null {
+  const out: string[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "(") {
+      let depth = 0;
+      let close = -1;
+      for (let j = i; j < raw.length; j++) {
+        if (raw[j] === "(") depth++;
+        else if (raw[j] === ")") {
+          depth--;
+          if (depth === 0) {
+            close = j;
+            break;
+          }
+        }
+      }
+      if (close === -1) return null;
+      const inner = raw.slice(i + 1, close);
+      if (inner.length === 0) return null;
+
+      const firstInner = inner[0];
+      const prev = out.length > 0 ? out[out.length - 1] : "";
+      const prevIsFuncOrPred = Boolean(prev) && /^[A-Z_]/.test(prev) && prev !== "AND" && prev !== "OR" && prev !== "NOT" && prev !== "WHERE";
+
+      if (firstInner === "SELECT" || firstInner === "WITH") {
+        out.push("_SUBQ_");
+        i = close + 1;
+        continue;
+      }
+      if (prevIsFuncOrPred) {
+        if (prev === "IN" || prev === "EXISTS" || prev === "ANY" || prev === "SOME" || prev === "ALL") {
+          out.push("_LIST_");
+        } else {
+          const fnName = out.pop()!;
+          const hasCol = inner.some(isColOrParamWhereToken);
+          out.push(hasCol ? `_FN_${fnName}_${inner.join("_")}_` : "''");
+        }
+        i = close + 1;
+        continue;
+      }
+      if (inner.includes(",")) {
+        out.push(inner.some(isColOrParamWhereToken) ? "_TUPLE_COL_" : "_LIST_");
+        i = close + 1;
+        continue;
+      }
+      if (inner.length === 1) {
+        out.push(inner[0]);
+        i = close + 1;
+        continue;
       }
     }
-    if (br.length === 3 && br[1] === "=" && br[0] === br[2]) {
-      return true;
+    out.push(raw[i]);
+    i++;
+  }
+  return out;
+}
+
+function evalAtomicWherePredicate(atom: string[]): BoolApprox {
+  if (atom.length === 0) return { taut: true, contra: false };
+  if (atom.includes("EXISTS") || atom.includes("_SUBQ_")) {
+    if (atom.length === 3 && (atom[1] === "=" || atom[1] === "<=>") && atom[0] === atom[2]) {
+      return { taut: true, contra: false };
+    }
+    return { taut: false, contra: false };
+  }
+  if (atom.length === 3 && (atom[1] === "=" || atom[1] === "<=>") && atom[0] === atom[2]) {
+    return { taut: true, contra: false };
+  }
+  if (atom.length === 3 && (atom[1] === "!=" || atom[1] === "<>") && atom[0] === atom[2]) {
+    return { taut: false, contra: true };
+  }
+  if (!atom.some(isColOrParamWhereToken)) {
+    const joined = atom.join(" ");
+    if (
+      joined === "FALSE" ||
+      joined === "0" ||
+      joined === "1 = 0" ||
+      joined === "'' != ''" ||
+      joined === "'' <> ''" ||
+      joined === "NOT TRUE" ||
+      joined === "NOT 1"
+    ) {
+      return { taut: false, contra: true };
+    }
+    return { taut: true, contra: false };
+  }
+  return { taut: false, contra: false };
+}
+
+function hasTautologyWhere(keywordSafe: string): boolean {
+  const upper = keywordSafe.toUpperCase();
+  const isWord = (c: string | undefined) => Boolean(c && /[A-Z0-9_]/.test(c));
+
+  // 1. Locate top-level `WHERE` at paren depth 0
+  let depth = 0;
+  let whereEnd = -1;
+  for (let i = 0; i < upper.length; i++) {
+    const ch = upper[i];
+    if (ch === "(") {
+      depth++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (depth === 0 && upper.slice(i, i + 5) === "WHERE" && !isWord(upper[i - 1]) && !isWord(upper[i + 5])) {
+      whereEnd = i + 5;
+      break;
     }
   }
-  return false;
+  if (whereEnd === -1) return false;
+  const rest = upper.slice(whereEnd);
+
+  // 2. Truncate at top-level (depth 0) trailing clauses (`ORDER`, `LIMIT`, `RETURNING`, `OFFSET`, `FOR`)
+  let clauseEnd = rest.length;
+  let d2 = 0;
+  for (let p = 0; p < rest.length; p++) {
+    const ch = rest[p];
+    if (ch === "(") {
+      d2++;
+      continue;
+    }
+    if (ch === ")") {
+      if (d2 > 0) d2--;
+      continue;
+    }
+    if (d2 === 0) {
+      for (const kw of ["ORDER", "LIMIT", "RETURNING", "OFFSET", "FOR"]) {
+        if (rest.slice(p, p + kw.length) === kw && !isWord(rest[p - 1]) && !isWord(rest[p + kw.length])) {
+          clauseEnd = p;
+          break;
+        }
+      }
+      if (clauseEnd === p) break;
+    }
+  }
+
+  const trimmed = rest.slice(0, clauseEnd).trim();
+  if (!trimmed) return true;
+
+  const tokenRe = /''|\$[0-9]+|\?|[A-Z_][A-Z0-9_.$]*|[0-9]+(?:\.[0-9]+)?|<=>|!=|<>|<=|>=|[(),]|\S/g;
+  const rawTokens = trimmed.match(tokenRe) ?? [];
+  const norm = normalizeWhereTokens(rawTokens);
+  if (!norm) return true;
+
+  let tokens = norm;
+  while (true) {
+    let changed = false;
+    const nextToks: string[] = [];
+    for (let k = 0; k < tokens.length; ) {
+      if (
+        k + 2 < tokens.length &&
+        tokens[k] === "(" &&
+        tokens[k + 2] === ")" &&
+        tokens[k + 1] !== "(" &&
+        tokens[k + 1] !== ")"
+      ) {
+        nextToks.push(tokens[k + 1]);
+        k += 3;
+        changed = true;
+      } else {
+        nextToks.push(tokens[k]);
+        k++;
+      }
+    }
+    tokens = nextToks;
+    if (!changed) break;
+  }
+
+  let pos = 0;
+  const parseOr = (): BoolApprox | null => {
+    let left = parseAnd();
+    if (!left) return null;
+    while (pos < tokens.length && tokens[pos] === "OR") {
+      pos++;
+      const right = parseAnd();
+      if (!right) return null;
+      left = { taut: left.taut || right.taut, contra: left.contra && right.contra };
+    }
+    return left;
+  };
+  const parseAnd = (): BoolApprox | null => {
+    let left = parseFactor();
+    if (!left) return null;
+    while (pos < tokens.length && tokens[pos] === "AND") {
+      pos++;
+      const right = parseFactor();
+      if (!right) return null;
+      left = { taut: left.taut && right.taut, contra: left.contra || right.contra };
+    }
+    return left;
+  };
+  const parseFactor = (): BoolApprox | null => {
+    if (pos >= tokens.length) return null;
+    if (tokens[pos] === "NOT" && pos + 1 < tokens.length && tokens[pos + 1] === "(") {
+      pos += 2;
+      const inner = parseOr();
+      if (!inner || pos >= tokens.length || tokens[pos] !== ")") return null;
+      pos++;
+      return { taut: inner.contra, contra: inner.taut };
+    }
+    if (tokens[pos] === "(") {
+      pos++;
+      const inner = parseOr();
+      if (!inner || pos >= tokens.length || tokens[pos] !== ")") return null;
+      pos++;
+      return inner;
+    }
+    const start = pos;
+    let betweenPending = false;
+    while (pos < tokens.length) {
+      const t = tokens[pos];
+      if (t === ")" || t === "OR") break;
+      if (t === "BETWEEN") {
+        betweenPending = true;
+      } else if (t === "AND") {
+        if (betweenPending) {
+          betweenPending = false;
+          pos++;
+          continue;
+        }
+        break;
+      }
+      pos++;
+    }
+    if (pos === start) return null;
+    return evalAtomicWherePredicate(tokens.slice(start, pos));
+  };
+
+  const res = parseOr();
+  if (!res || pos !== tokens.length) return true;
+  return res.taut;
 }
 
 /**
@@ -603,7 +832,7 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
   if (
     envCfg.blockTautologyWhere !== false &&
     (lead === "UPDATE" || lead === "DELETE") &&
-    hasTautologyWhere(topLevel)
+    hasTautologyWhere(keywordSafe)
   ) {
     return deny(
       req,
@@ -792,8 +1021,13 @@ function evaluateMongo(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evalu
     };
   }
 
-  if (/\b(?:__proto__|constructor|prototype)\b/.test(cleaned)) {
-    return deny(req, "MONGO_PROTO_POLLUTION", "Forbidden prototype key detected in MongoDB statement", envCfg);
+  if (
+    /\b__proto__\b/.test(cleaned) ||
+    /['"]?(?:constructor|prototype)['"]?\s*:/.test(cleaned) ||
+    /\.\s*(?:constructor|prototype)\b/.test(cleaned) ||
+    /\[\s*['"](?:constructor|prototype)['"]\s*\]/.test(cleaned)
+  ) {
+    return deny(req, "MONGO_PROTO_POLLUTION", "Forbidden prototype pollution key or property access detected", envCfg);
   }
   if (MONGO_BANNED_OPS_RE.test(cleaned)) {
     return deny(req, "MONGO_BANNED_OP", "Forbidden MongoDB operator ($where/$eval/$out/$merge/etc.) detected", envCfg);

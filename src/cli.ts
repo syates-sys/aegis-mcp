@@ -9,7 +9,7 @@ import { startDashboardServer } from "./dashboard/server.js";
 import { loadGatewayClients, startHttpMcpGateway } from "./gateway/http-gateway.js";
 import { evaluateWithKernelAsync, resolveKernelBinary } from "./kernel/bridge.js";
 import { type DownstreamFraming, startMcpSecurityProxy } from "./mcp/proxy.js";
-import { createFirewallRuntime, startMcpStdioServer } from "./mcp/server.js";
+import { createFirewallRuntime, SERVER_VERSION, startMcpStdioServer } from "./mcp/server.js";
 import { loadPolicy, resolvePolicyPath } from "./policy/loader.js";
 import type { FirewallProtocol } from "./policy/types.js";
 
@@ -122,6 +122,10 @@ async function main(): Promise<void> {
   }
   if (args[0] === "-h" || args[0] === "--help") {
     console.log(usage());
+    return;
+  }
+  if (args[0] === "-v" || args[0] === "--version" || args[0] === "version") {
+    console.log(SERVER_VERSION);
     return;
   }
 
@@ -327,7 +331,12 @@ async function main(): Promise<void> {
     const clients = loadGatewayClients(typeof flags.tokens === "string" ? flags.tokens : undefined);
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
     const port = flags.port ? Number(flags.port) : 17891;
-    const rawFraming = typeof flags["downstream-framing"] === "string" ? (flags["downstream-framing"] as DownstreamFraming) : undefined;
+    const rawFraming = typeof flags["downstream-framing"] === "string" ? flags["downstream-framing"] : undefined;
+    if (rawFraming && rawFraming !== "auto" && rawFraming !== "newline" && rawFraming !== "content-length") {
+      console.error(`Invalid --downstream-framing "${rawFraming}" (expected auto | newline | content-length)`);
+      process.exitCode = 1;
+      return;
+    }
     void startHttpMcpGateway({
       downstreamCmd: cmdList[0],
       downstreamArgs: cmdList.slice(1),
@@ -338,7 +347,7 @@ async function main(): Promise<void> {
       auditPath,
       approvalsPath,
       kernelBinPath,
-      downstreamFraming: rawFraming,
+      downstreamFraming: rawFraming as DownstreamFraming | undefined,
       holdApprovals: Boolean(flags["hold-approvals"]),
       holdTimeoutSec: flags["hold-timeout"] ? Number(flags["hold-timeout"]) : 60,
       defaultEnv,
@@ -407,7 +416,7 @@ async function main(): Promise<void> {
 
   if (sub === "eval") {
     const stmtTokens = [...positional, ...downstream];
-    const res = rt.handleToolCall("firewall_evaluate", {
+    const res = await rt.handleToolCallAsync("firewall_evaluate", {
       env: String(flags.env ?? defaultEnv ?? ""),
       protocol: String(flags.proto ?? defaultProto ?? "sql"),
       statement: stmtTokens.join(" "),

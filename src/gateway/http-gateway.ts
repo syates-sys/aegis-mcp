@@ -1,4 +1,4 @@
-import { type ChildProcessByStdio, spawn } from "node:child_process";
+import type { ChildProcessByStdio } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -11,6 +11,7 @@ import { evaluateWithKernelAsync } from "../kernel/bridge.js";
 import { extractMcpToolStatements } from "../mcp/extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "../mcp/framing.js";
 import { type DownstreamFraming } from "../mcp/proxy.js";
+import { spawnDownstreamMcp } from "../mcp/spawn-downstream.js";
 import { PolicyStore } from "../policy/loader.js";
 import type { FirewallProtocol } from "../policy/types.js";
 import { redactStructuredText } from "../security/redactor.js";
@@ -183,10 +184,7 @@ export function startHttpMcpGateway(opts: {
       clearTimeout(respawnTimer);
       respawnTimer = null;
     }
-    const proc = spawn(opts.downstreamCmd, opts.downstreamArgs, {
-      stdio: ["pipe", "pipe", "inherit"],
-      env: process.env,
-    });
+    const proc = spawnDownstreamMcp(opts.downstreamCmd, opts.downstreamArgs, process.env);
     child = proc;
 
     const framer = new JsonRpcStreamFramer(handleDownstreamFrame);
