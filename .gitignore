@@ -1,0 +1,7 @@
+node_modules/
+dist/
+kernel-rs/target/
+*.log
+.DS_Store
+.aegis-mcp/
+*.tgz

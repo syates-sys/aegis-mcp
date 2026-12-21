@@ -1,0 +1,27 @@
+{
+  "version": "1.0",
+  "policyName": "default-zero-trust-policy",
+  "environments": {
+    "prod": {
+      "mode": "strict_read_only",
+      "sessionReadOnly": true,
+      "maxScanRows": 10000000,
+      "redactFields": ["password", "passwd", "token", "secret", "api_key", "phone", "mobile", "ssn", "credit_card"],
+      "blockedTables": ["mysql.user", "mysql.global_priv", "mysql.db"],
+      "requireApprovalPatterns": []
+    },
+    "test": {
+      "mode": "guarded_crud",
+      "sessionReadOnly": false,
+      "maxScanRows": 50000000,
+      "redactFields": ["password", "passwd", "secret", "api_key"],
+      "requireWhereOnSqlMutation": true,
+      "blockDdl": true,
+      "requireReadAfterWrite": true,
+      "requireNonEmptyFilterOnMongoMany": true,
+      "blockMongoDrop": true,
+      "blockedRedisCommands": ["KEYS", "FLUSHDB", "FLUSHALL", "EVAL", "EVALSHA", "SCRIPT", "CONFIG", "SHUTDOWN", "SLAVEOF", "REPLICAOF", "MODULE", "DEBUG"],
+      "requireApprovalPatterns": ["DELETE\\s+FROM\\s+billing_orders", "deleteMany"]
+    }
+  }
+}

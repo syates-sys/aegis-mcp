@@ -1,0 +1,56 @@
+{
+  "name": "aegis-mcp",
+  "version": "0.3.0",
+  "description": "Deterministic Zero-Trust Security Firewall & Policy Kernel for AI Agents (MCP Proxy + SQL/Mongo/Redis Guard + Redaction + Hash-Chained Audit Ledger).",
+  "author": "Sean Yates",
+  "homepage": "https://github.com/syates-sys/aegis-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/syates-sys/aegis-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/syates-sys/aegis-mcp/issues"
+  },
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "ai-agent",
+    "security",
+    "firewall",
+    "zero-trust",
+    "sql-guard",
+    "mongodb",
+    "redis",
+    "policy-as-code"
+  ],
+  "files": [
+    "dist/src/**",
+    "policy.example.yaml",
+    "policy.example.json",
+    "kernel-rs/Cargo.toml",
+    "kernel-rs/src/**",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "aegis-mcp": "./dist/src/mcp/server.js",
+    "aegis": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build:kernel": "cargo build --release --manifest-path kernel-rs/Cargo.toml",
+    "test:kernel": "cargo test --manifest-path kernel-rs/Cargo.toml",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "verify": "npm run typecheck && npm test",
+    "verify:all": "npm run test:kernel && npm run build:kernel && npm run verify"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  }
+}

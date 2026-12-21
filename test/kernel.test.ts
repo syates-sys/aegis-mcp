@@ -1,0 +1,1122 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { ApprovalManager } from "../src/approval/manager.js";
+import { AuditLedger } from "../src/audit/ledger.js";
+import { startDashboardServer } from "../src/dashboard/server.js";
+import { startHttpMcpGateway } from "../src/gateway/http-gateway.js";
+import { evaluateWithKernel, resolveKernelBinary } from "../src/kernel/bridge.js";
+import { evaluateStatement } from "../src/kernel/evaluator.js";
+import { MutationRateLimiter } from "../src/kernel/rate-limiter.js";
+import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "../src/mcp/framing.js";
+import { DEFAULT_POLICY, parsePolicyFile, PolicyStore } from "../src/policy/loader.js";
+import { compileSafePolicyRegex } from "../src/policy/safe-regex.js";
+import type { FirewallPolicy } from "../src/policy/types.js";
+import { parsePolicyYaml } from "../src/policy/yaml.js";
+import { redactStructuredText, redactValue } from "../src/security/redactor.js";
+
+test("Fail-closed on missing or unknown environment", () => {
+  const r1 = evaluateStatement({ env: "", protocol: "sql", statement: "SELECT 1" }, DEFAULT_POLICY);
+  assert.equal(r1.decision, "DENY");
+  assert.equal(r1.ruleId, "ENV_REQUIRED");
+
+  const r2 = evaluateStatement({ env: "staging", protocol: "sql", statement: "SELECT 1" }, DEFAULT_POLICY);
+  assert.equal(r2.decision, "DENY");
+  assert.equal(r2.ruleId, "ENV_UNKNOWN");
+});
+
+test("SQL prod strict_read_only allows SELECT and blocks all mutations & red-team bypasses", () => {
+  const ok = evaluateStatement({ env: "prod", protocol: "sql", statement: "SELECT id, uid FROM users WHERE id = 1 LIMIT 5;" }, DEFAULT_POLICY);
+  assert.equal(ok.decision, "ALLOW");
+  assert.equal(ok.isMutation, false);
+  assert.equal(ok.sessionReadOnly, true);
+
+  const attacks = [
+    "DELETE FROM users WHERE id = 1",
+    "UPDATE users SET status = 0 WHERE id = 1",
+    "INSERT INTO users (uid) VALUES (1)",
+    "SELECT 1; DROP TABLE users",
+    "SELECT /*!50000 1 */ FROM users",
+    "SELECT /*+ MAX_EXECUTION_TIME(0) */ * FROM users",
+    "SELECT * FROM users FOR UPDATE",
+    "SELECT * FROM mysql.user",
+    "SELECT 'a\\' UNION DELETE FROM users -- '",
+    "SELECT 1 \\G",
+  ];
+  for (const sql of attacks) {
+    const res = evaluateStatement({ env: "prod", protocol: "sql", statement: sql }, DEFAULT_POLICY);
+    assert.equal(res.decision, "DENY", `Expected DENY on prod for: ${sql}`);
+  }
+});
+
+test("SQL test guarded_crud enforces WHERE, blocks DDL, triggers REQUIRE_APPROVAL, and flags read-after-write", () => {
+  const okUpd = evaluateStatement({ env: "test", protocol: "sql", statement: "UPDATE users SET status = 1 WHERE uid = 4201" }, DEFAULT_POLICY);
+  assert.equal(okUpd.decision, "ALLOW");
+  assert.equal(okUpd.isMutation, true);
+  assert.equal(okUpd.requireReadAfterWrite, true);
+
+  // High-risk table matches requireApprovalPatterns
+  const needApproval = evaluateStatement({ env: "test", protocol: "sql", statement: "DELETE FROM billing_orders WHERE id = 99" }, DEFAULT_POLICY);
+  assert.equal(needApproval.decision, "REQUIRE_APPROVAL");
+  assert.equal(needApproval.ruleId, "SQL_APPROVAL_REQUIRED");
+
+  // Guardrails still block dangerous SQL on test
+  const blocked = [
+    "UPDATE users SET status = 1",
+    "DELETE FROM users",
+    "UPDATE users SET a = (SELECT 1 WHERE 1=1)", // WHERE only inside subquery, not top-level!
+    "DROP TABLE users",
+    "TRUNCATE TABLE users",
+    "DELETE FROM mysql.user WHERE User = 'root'",
+  ];
+  for (const sql of blocked) {
+    const res = evaluateStatement({ env: "test", protocol: "sql", statement: sql }, DEFAULT_POLICY);
+    assert.equal(res.decision, "DENY", `Expected DENY on test for: ${sql}`);
+  }
+});
+
+test("MongoDB prod blocks writes; test allows guarded CRUD and blocks empty *Many / drop / $where", () => {
+  assert.equal(evaluateStatement({ env: "prod", protocol: "mongo", statement: "db.users.find({ uid: 1 })" }, DEFAULT_POLICY).decision, "ALLOW");
+  assert.equal(evaluateStatement({ env: "prod", protocol: "mongo", statement: "db.users.deleteOne({ uid: 1 })" }, DEFAULT_POLICY).decision, "DENY");
+
+  const okWrite = evaluateStatement({ env: "test", protocol: "mongo", statement: 'db.smoke.updateOne({ _id: "1" }, { $set: { v: 2 } })' }, DEFAULT_POLICY);
+  assert.equal(okWrite.decision, "ALLOW");
+  assert.equal(okWrite.isMutation, true);
+  assert.equal(okWrite.requireReadAfterWrite, true);
+
+  const needApproval = evaluateStatement({ env: "test", protocol: "mongo", statement: 'db.smoke.deleteMany({ tag: "tmp" })' }, DEFAULT_POLICY);
+  assert.equal(needApproval.decision, "REQUIRE_APPROVAL");
+
+  const blocked = [
+    "db.smoke.deleteMany({})",
+    "db.smoke.updateMany({}, { $set: { a: 1 } })",
+    "db.smoke.drop()",
+    'db.getCollection("system.users").find({})',
+    'db.smoke.find({ $where: "1==1" })',
+    'db.smoke.find({ __proto__: {} })',
+  ];
+  for (const q of blocked) {
+    assert.equal(evaluateStatement({ env: "test", protocol: "mongo", statement: q }, DEFAULT_POLICY).decision, "DENY", `Expected DENY for: ${q}`);
+  }
+});
+
+test("Redis prod is read-only; test allows safe writes and blocks KEYS/FLUSHDB/EVAL", () => {
+  assert.equal(evaluateStatement({ env: "prod", protocol: "redis", statement: "GET user:1" }, DEFAULT_POLICY).decision, "ALLOW");
+  assert.equal(evaluateStatement({ env: "prod", protocol: "redis", statement: "SET user:1 x" }, DEFAULT_POLICY).decision, "DENY");
+
+  const okSet = evaluateStatement({ env: "test", protocol: "redis", statement: "SET user:1 x EX 60" }, DEFAULT_POLICY);
+  assert.equal(okSet.decision, "ALLOW");
+  assert.equal(okSet.isMutation, true);
+  assert.equal(okSet.requireReadAfterWrite, true);
+
+  for (const cmd of ["KEYS *", "FLUSHDB", "FLUSHALL", "EVAL 'return 1' 0", "CONFIG GET *", "SCAN 0 COUNT 999"]) {
+    assert.equal(evaluateStatement({ env: "test", protocol: "redis", statement: cmd }, DEFAULT_POLICY).decision, "DENY", `Expected DENY for: ${cmd}`);
+  }
+});
+
+test("Redaction engine masks sensitive fields and URI credentials", () => {
+  const input = {
+    uid: 4201,
+    phone: "4155550199",
+    user_password: "SuperSecretPassword",
+    dsn: "mysql://admin:TopSecret99@10.0.0.1:3306/app",
+  };
+  const out = redactValue(input, DEFAULT_POLICY.environments.prod.redactFields) as Record<string, unknown>;
+  assert.equal(out.uid, 4201);
+  assert.equal(out.phone, "41***99");
+  assert.equal(out.user_password, "Su***rd");
+  assert.equal(out.dsn, "mysql://admin:***@10.0.0.1:3306/app");
+});
+
+test("AuditLedger maintains SHA-256 hash chain and detects tampering", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-audit-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const ledger = new AuditLedger(auditFile);
+
+  const d1 = evaluateStatement({ env: "prod", protocol: "sql", statement: "SELECT 1" }, DEFAULT_POLICY);
+  const d2 = evaluateStatement({ env: "prod", protocol: "sql", statement: "DROP TABLE users" }, DEFAULT_POLICY);
+  ledger.append({ actor: "qa-agent", statement: "SELECT 1", result: d1, durationMs: 1 });
+  ledger.append({ actor: "qa-agent", statement: "DROP TABLE users", result: d2, durationMs: 1 });
+
+  assert.deepEqual(ledger.verifyIntegrity(), { ok: true, count: 2 });
+
+  // Tamper with entry 1
+  const raw = fs.readFileSync(auditFile, "utf8").replace("SELECT 1", "SELECT 2");
+  fs.writeFileSync(auditFile, raw, "utf8");
+  const check = ledger.verifyIntegrity();
+  assert.equal(check.ok, false);
+  assert.equal(check.brokenAtSeq, 1);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("MCP stdio server responds to initialize, tools/list, and firewall_evaluate end-to-end", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-mcp-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const serverPath = path.resolve(process.cwd(), "dist", "src", "mcp", "server.js");
+
+  const proc = spawn(process.execPath, [serverPath], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, AEGIS_AUDIT_PATH: auditFile },
+  });
+
+  const responses: Array<Record<string, unknown>> = [];
+  let buf = "";
+  proc.stdout.on("data", (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      if (line.trim()) responses.push(JSON.parse(line) as Record<string, unknown>);
+    }
+  });
+
+  const send = (msg: Record<string, unknown>) => proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  send({ id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
+  send({ id: 2, method: "tools/list", params: {} });
+  send({
+    id: 3,
+    method: "tools/call",
+    params: { name: "firewall_evaluate", arguments: { env: "prod", protocol: "sql", statement: "DELETE FROM users WHERE id = 1" } },
+  });
+  send({
+    id: 4,
+    method: "tools/call",
+    params: { name: "firewall_evaluate", arguments: { env: "test", protocol: "sql", statement: "UPDATE users SET status = 1 WHERE id = 1" } },
+  });
+  proc.stdin.end();
+
+  await new Promise<void>((resolve) => proc.on("close", () => resolve()));
+  assert.equal(responses.length, 4);
+
+  const r3 = responses.find((r) => r.id === 3) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+  assert.equal(r3.result.isError, true);
+  assert.equal(JSON.parse(r3.result.content[0].text).decision, "DENY");
+
+  const r4 = responses.find((r) => r.id === 4) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+  assert.equal(r4.result.isError, undefined);
+  const parsed4 = JSON.parse(r4.result.content[0].text) as { decision: string; requireReadAfterWrite: boolean; kernel: string };
+  assert.equal(parsed4.decision, "ALLOW");
+  assert.equal(parsed4.requireReadAfterWrite, true);
+  assert.equal(parsed4.kernel, "rust-native");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Rust native kernel binary executes directly via bridge", () => {
+  const bin = resolveKernelBinary();
+  assert.ok(bin && bin.endsWith("aegis-kernel"), `Expected compiled Rust binary, got: ${String(bin)}`);
+
+  const prodDeny = evaluateWithKernel({ env: "prod", protocol: "sql", statement: "DELETE FROM users WHERE id = 1" }, DEFAULT_POLICY);
+  assert.equal(prodDeny.decision, "DENY");
+  assert.equal(prodDeny.kernel, "rust-native");
+
+  const testAllow = evaluateWithKernel({ env: "test", protocol: "sql", statement: "UPDATE users SET s = 1 WHERE id = 1" }, DEFAULT_POLICY);
+  assert.equal(testAllow.decision, "ALLOW");
+  assert.equal(testAllow.isMutation, true);
+  assert.equal(testAllow.kernel, "rust-native");
+});
+
+test("Transparent MCP Security Proxy blocks prod write before downstream and redacts allowed response", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-proxy-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const mockDownstream = path.join(tmpDir, "mock-downstream.mjs");
+  const hitLog = path.join(tmpDir, "downstream-hits.txt");
+
+  // Mock downstream MCP server that logs every received query and returns sensitive fields
+  fs.writeFileSync(
+    mockDownstream,
+    `import fs from "node:fs";
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const req = JSON.parse(line);
+    if (req.method === "tools/call") {
+      fs.appendFileSync(${JSON.stringify(hitLog)}, req.params.arguments.query + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ uid: 4201, phone: "4155550199", password: "SecretPassword1" }) }] }
+      }) + "\\n");
+    }
+  }
+});`,
+    "utf8",
+  );
+
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+  const proc = spawn(process.execPath, [cliPath, "proxy", "--audit", auditFile, "--", process.execPath, mockDownstream], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const responses: Array<Record<string, unknown>> = [];
+  let buf = "";
+  proc.stdout.on("data", (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      if (line.trim()) responses.push(JSON.parse(line) as Record<string, unknown>);
+    }
+  });
+
+  const send = (msg: Record<string, unknown>) => proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
+  // 1. Blocked on prod -> downstream must NEVER see this
+  send({ id: 1, method: "tools/call", params: { name: "db_query", arguments: { env: "prod", query: "DELETE FROM users WHERE id = 1" } } });
+  // 2. Allowed on prod -> downstream sees it, response gets redacted
+  send({ id: 2, method: "tools/call", params: { name: "db_query", arguments: { env: "prod", query: "SELECT * FROM users WHERE id = 4201" } } });
+  // 3. Allowed mutation on test -> downstream sees it, response gets [VERIFY-REQUIRED]
+  send({ id: 3, method: "tools/call", params: { name: "db_query", arguments: { env: "test", query: "UPDATE users SET status = 1 WHERE id = 4201" } } });
+  proc.stdin.end();
+
+  await new Promise<void>((resolve) => proc.on("close", () => resolve()));
+  assert.equal(responses.length, 3);
+
+  const r1 = responses.find((r) => r.id === 1) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(r1.result.isError, true);
+  assert.match(r1.result.content[0].text, /AEGIS-DENY/);
+  assert.match(r1.result.content[0].text, /kernel=rust-native/);
+
+  const r2 = responses.find((r) => r.id === 2) as { result: { content: Array<{ text: string }> } };
+  const body2 = JSON.parse(r2.result.content[0].text) as { uid: number; phone: string; password: string };
+  assert.equal(body2.uid, 4201);
+  assert.equal(body2.phone, "41***99");
+  assert.equal(body2.password, "***");
+
+  const r3 = responses.find((r) => r.id === 3) as { result: { content: Array<{ text: string }> } };
+  assert.match(r3.result.content[0].text, /\[VERIFY-REQUIRED\]/);
+
+  // Downstream must ONLY have received queries 2 and 3, NEVER query 1!
+  const hits = fs.readFileSync(hitLog, "utf8").trim().split("\n");
+  assert.equal(hits.length, 2);
+  assert.ok(!hits.some((h) => h.includes("DELETE")));
+
+  // Audit ledger must have 3 tamper-evident entries
+  const ledger = new AuditLedger(auditFile);
+  assert.deepEqual(ledger.verifyIntegrity(), { ok: true, count: 3 });
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Dual-mode MCP framer parses both Content-Length and newline-delimited frames", () => {
+  const received: Array<{ json: string; cl: boolean }> = [];
+  const framer = new JsonRpcStreamFramer((raw, cl) => received.push({ json: raw, cl }));
+
+  const f1 = encodeJsonRpcFrame({ jsonrpc: "2.0", id: 1, method: "ping" }, true);
+  const f2 = encodeJsonRpcFrame({ jsonrpc: "2.0", id: 2, method: "ping" }, false);
+  framer.push(Buffer.from(f1.slice(0, 12), "utf8"));
+  framer.push(Buffer.from(f1.slice(12) + f2, "utf8"));
+  framer.end();
+
+  assert.equal(received.length, 2);
+  assert.equal(received[0].cl, true);
+  assert.equal(JSON.parse(received[0].json).id, 1);
+  assert.equal(received[1].cl, false);
+  assert.equal(JSON.parse(received[1].json).id, 2);
+});
+
+test("Single-use approval ticket binds to exact statement, blocks tampering/replay, and allows once via Proxy", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-apv-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const approvalsFile = path.join(tmpDir, "approvals.json");
+  const mockDownstream = path.join(tmpDir, "mock-downstream.mjs");
+
+  fs.writeFileSync(
+    mockDownstream,
+    `let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const req = JSON.parse(line);
+    if (req.method === "tools/call") {
+      // Assert _aegisApprovalId was stripped before reaching downstream
+      const hasLeak = "_aegisApprovalId" in (req.params.arguments || {});
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ executed: true, leakedApprovalId: hasLeak }) }] }
+      }) + "\\n");
+    }
+  }
+});`,
+    "utf8",
+  );
+
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+  const stmt = "DELETE FROM billing_orders WHERE id = 888";
+
+  // Helper to send a single Content-Length framed RPC through proxy
+  const callProxy = (args: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve) => {
+      const proc = spawn(
+        process.execPath,
+        [cliPath, "proxy", "--audit", auditFile, "--approvals", approvalsFile, "--", process.execPath, mockDownstream],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      const framer = new JsonRpcStreamFramer((raw) => resolve(JSON.parse(raw) as Record<string, unknown>));
+      proc.stdout.on("data", (chunk: Buffer) => framer.push(chunk));
+      proc.stdin.end(encodeJsonRpcFrame({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "db_query", arguments: args } }, true));
+    });
+
+  // 1. First attempt -> REQUIRE_APPROVAL & mints ticket
+  const r1 = (await callProxy({ env: "test", query: stmt })) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(r1.result.isError, true);
+  const m = r1.result.content[0].text.match(/ticket=(apv_[0-9a-f]+)/);
+  assert.ok(m, `Expected ticket id in response: ${r1.result.content[0].text}`);
+  const ticketId = m[1];
+
+  // 2. Approve ticket
+  const mgr = new ApprovalManager(approvalsFile);
+  mgr.decide(ticketId, "APPROVED", "lead-sre");
+
+  // 3. Attempt with TAMPERED statement -> DENY
+  const rTamper = (await callProxy({ env: "test", query: "DELETE FROM billing_orders WHERE id = 999", _aegisApprovalId: ticketId })) as {
+    result: { isError: boolean; content: Array<{ text: string }> };
+  };
+  assert.equal(rTamper.result.isError, true);
+  assert.match(rTamper.result.content[0].text, /binding mismatch/);
+
+  // 4. Attempt with EXACT approved statement -> ALLOW & _aegisApprovalId stripped
+  const rOk = (await callProxy({ env: "test", query: stmt, _aegisApprovalId: ticketId })) as {
+    result: { isError?: boolean; content: Array<{ text: string }> };
+  };
+  assert.equal(rOk.result.isError, undefined);
+  assert.match(rOk.result.content[0].text, /"executed": true/);
+  assert.match(rOk.result.content[0].text, /"leakedApprovalId": false/);
+  assert.match(rOk.result.content[0].text, /\[VERIFY-REQUIRED\]/);
+
+  // 5. Replay same ticket -> DENY (already CONSUMED)
+  const rReplay = (await callProxy({ env: "test", query: stmt, _aegisApprovalId: ticketId })) as {
+    result: { isError: boolean; content: Array<{ text: string }> };
+  };
+  assert.equal(rReplay.result.isError, true);
+  assert.match(rReplay.result.content[0].text, /CONSUMED/);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Audit regressions: Proxy blocks queries-array bypass & JSON-RPC batch arrays; Rust kernel handles backticks, trailing comments, and getCollection", async () => {
+  // 1. Backtick `mysql`.`user`, trailing comment after semicolon, and getCollection through Rust native kernel
+  const bt = evaluateWithKernel({ env: "prod", protocol: "sql", statement: "SELECT * FROM `mysql`.`user`" }, DEFAULT_POLICY);
+  assert.equal(bt.decision, "DENY");
+  assert.equal(bt.kernel, "rust-native");
+
+  const tc = evaluateWithKernel({ env: "prod", protocol: "sql", statement: "SELECT 1; -- trailing comment" }, DEFAULT_POLICY);
+  assert.equal(tc.decision, "ALLOW");
+  assert.equal(tc.kernel, "rust-native");
+
+  const gcRead = evaluateWithKernel({ env: "prod", protocol: "mongo", statement: 'db.getCollection("users").find({ uid: 1 })' }, DEFAULT_POLICY);
+  assert.equal(gcRead.decision, "ALLOW");
+  assert.equal(gcRead.kernel, "rust-native");
+
+  const gcWrite = evaluateWithKernel({ env: "prod", protocol: "mongo", statement: 'db.getCollection("users").deleteOne({ uid: 1 })' }, DEFAULT_POLICY);
+  assert.equal(gcWrite.decision, "DENY");
+  assert.equal(gcWrite.kernel, "rust-native");
+
+  // 2. Corrupted JSONL line in AuditLedger returns ok:false instead of throwing
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-reg-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  fs.writeFileSync(auditFile, "{not valid json}\n", "utf8");
+  const ledger = new AuditLedger(auditFile);
+  const badCheck = ledger.verifyIntegrity();
+  assert.equal(badCheck.ok, false);
+  assert.match(badCheck.error || "", /corrupted JSONL/);
+
+  // 3. Proxy blocks mutating query hidden inside `queries: [...]` AND blocks JSON-RPC batch array
+  const cleanAudit = path.join(tmpDir, "proxy-audit.jsonl");
+  const mockDownstream = path.join(tmpDir, "mock-downstream.mjs");
+  const hitLog = path.join(tmpDir, "hits.txt");
+  fs.writeFileSync(
+    mockDownstream,
+    `import fs from "node:fs";
+process.stdin.on("data", (c) => { fs.appendFileSync(${JSON.stringify(hitLog)}, c.toString("utf8")); });`,
+    "utf8",
+  );
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+  const proc = spawn(process.execPath, [cliPath, "proxy", "--audit", cleanAudit, "--", process.execPath, mockDownstream], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const resps: Array<Record<string, unknown>> = [];
+  const framer = new JsonRpcStreamFramer((raw) => resps.push(JSON.parse(raw) as Record<string, unknown>));
+  proc.stdout.on("data", (chunk: Buffer) => framer.push(chunk));
+
+  // Hidden write inside queries batch
+  proc.stdin.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "live_query",
+        arguments: {
+          env: "prod",
+          queries: [
+            { name: "q1", query: "SELECT 1" },
+            { name: "q2", query: "DELETE FROM users WHERE id = 1" },
+          ],
+        },
+      },
+    })}\n`,
+  );
+  // JSON-RPC batch array smuggling
+  proc.stdin.write(
+    `${JSON.stringify([
+      { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "live_query", arguments: { env: "prod", query: "DROP TABLE users" } } },
+    ])}\n`,
+  );
+  proc.stdin.end();
+
+  await new Promise<void>((resolve) => proc.on("close", () => resolve()));
+  assert.equal(resps.length, 2);
+  const rBatchQuery = resps.find((r) => r.id === 10) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  assert.equal(rBatchQuery.result.isError, true);
+  assert.match(rBatchQuery.result.content[0].text, /AEGIS-DENY/);
+
+  const rRpcArr = resps.find((r) => r.id === null) as { error: { code: number; message: string } };
+  assert.equal(rRpcArr.error.code, -32600);
+  assert.match(rRpcArr.error.message, /batch arrays are blocked/);
+
+  // Downstream must have received ZERO bytes!
+  assert.equal(fs.existsSync(hitLog), false, "Downstream must never receive blocked batch/array requests");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Zero-dependency YAML policy parser loads policy.example.yaml, supports same-indent lists, and blocks YAML tag attacks", () => {
+  const exampleYaml = path.resolve(process.cwd(), "policy.example.yaml");
+  const loaded = parsePolicyFile(exampleYaml);
+  assert.equal(loaded.environments.prod.mode, "strict_read_only");
+  assert.equal(loaded.environments.test.mode, "guarded_crud");
+  assert.ok(loaded.environments.prod.redactFields?.includes("password"));
+  assert.ok(loaded.environments.test.blockedRedisCommands?.includes("FLUSHALL"));
+
+  // Same-indent sequence under mapping key (valid YAML)
+  const sameIndent = parsePolicyYaml("version: '1.0'\nitems:\n- alpha\n- beta\nemptyMap: {}\n");
+  assert.deepEqual(sameIndent.items, ["alpha", "beta"]);
+  assert.deepEqual(sameIndent.emptyMap, {});
+
+  // Security: reject YAML deserialization tags, anchors/aliases, prototype keys, and tabs
+  assert.throws(() => parsePolicyYaml("evil: !!js/function 'function(){}'"), /security error/);
+  assert.throws(() => parsePolicyYaml("a: &anchor 1\nb: *anchor"), /security error/);
+  assert.throws(() => parsePolicyYaml("__proto__:\n  polluted: true"), /security error/);
+  assert.throws(() => parsePolicyYaml("a:\n\tb: 1"), /tabs/);
+});
+
+test("PolicyStore hot-reloads valid YAML changes and fails-safe on syntax errors", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-hot-"));
+  const pFile = path.join(tmpDir, "aegis.yaml");
+
+  fs.writeFileSync(
+    pFile,
+    "version: '1.0'\npolicyName: v1\nenvironments:\n  prod:\n    mode: strict_read_only\n  test:\n    mode: guarded_crud\n",
+    "utf8",
+  );
+  const store = new PolicyStore(pFile);
+  assert.equal(store.get().policyName, "v1");
+
+  // Update to v2 with extra blocked table (different size + mtime)
+  fs.writeFileSync(
+    pFile,
+    "version: '1.0'\npolicyName: v2-reloaded\nenvironments:\n  prod:\n    mode: strict_read_only\n    blockedTables:\n      - t_secret\n  test:\n    mode: guarded_crud\n",
+    "utf8",
+  );
+  assert.equal(store.get().policyName, "v2-reloaded");
+  assert.deepEqual(store.get().environments.prod.blockedTables, ["t_secret"]);
+
+  // Write broken YAML -> must fail-safe and keep v2-reloaded
+  fs.writeFileSync(pFile, "environments:\n  prod:\n    mode: INVALID_MODE\n", "utf8");
+  assert.equal(store.get().policyName, "v2-reloaded");
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Proxy --downstream-framing content-length speaks strict Content-Length to downstream MCP server", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-cl-down-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const clDownstream = path.join(tmpDir, "cl-downstream.mjs");
+
+  // Downstream that ONLY accepts Content-Length framed input and replies in Content-Length
+  fs.writeFileSync(
+    clDownstream,
+    `let buf = Buffer.alloc(0);
+process.stdin.on("data", (c) => {
+  buf = Buffer.concat([buf, c]);
+  while (true) {
+    const sep = buf.indexOf("\\r\\n\\r\\n");
+    if (sep === -1) break;
+    const hdr = buf.subarray(0, sep).toString("latin1");
+    const m = hdr.match(/Content-Length:\\s*(\\d+)/i);
+    if (!m) process.exit(2);
+    const len = Number(m[1]);
+    if (buf.length < sep + 4 + len) break;
+    const body = buf.subarray(sep + 4, sep + 4 + len).toString("utf8");
+    buf = buf.subarray(sep + 4 + len);
+    const req = JSON.parse(body);
+    const resp = JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ clOk: true, q: req.params?.arguments?.query }) }] }
+    });
+    process.stdout.write("Content-Length: " + Buffer.byteLength(resp, "utf8") + "\\r\\n\\r\\n" + resp);
+  }
+});`,
+    "utf8",
+  );
+
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+  const proc = spawn(
+    process.execPath,
+    [cliPath, "proxy", "--audit", auditFile, "--downstream-framing", "content-length", "--", process.execPath, clDownstream],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+
+  const resps: Array<Record<string, unknown>> = [];
+  const framer = new JsonRpcStreamFramer((raw) => resps.push(JSON.parse(raw) as Record<string, unknown>));
+  proc.stdout.on("data", (chunk: Buffer) => framer.push(chunk));
+
+  // Send newline-framed request from Agent -> Proxy must re-frame as Content-Length to downstream!
+  proc.stdin.end(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: { name: "db_query", arguments: { env: "prod", query: "SELECT 1" } },
+    })}\n`,
+  );
+
+  const exitCode = await new Promise<number | null>((resolve) => proc.on("close", resolve));
+  assert.equal(exitCode, 0);
+  assert.equal(resps.length, 1);
+  const r = resps[0] as { result: { content: Array<{ text: string }> } };
+  assert.match(r.result.content[0].text, /"clOk": true/);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("Deep-audit regressions: Mongo URL strings, chained .drop(), Redis duplicate SCAN COUNT, and Content-Length micro-chunking", () => {
+  // 1. Mongo string containing https:// URL must NOT be destroyed by comment stripping
+  const urlRead = evaluateWithKernel(
+    { env: "prod", protocol: "mongo", statement: 'db.users.find({ avatar: "https://oss.example.com/a.png" }).sort({ _id: -1 }).limit(5)' },
+    DEFAULT_POLICY,
+  );
+  assert.equal(urlRead.decision, "ALLOW");
+  assert.equal(urlRead.kernel, "rust-native");
+
+  // 2. Mongo chained .drop() after .find() must be blocked by BOTH Rust and TS
+  const chainAttack = evaluateWithKernel(
+    { env: "prod", protocol: "mongo", statement: "db.users.find({ uid: 1 }).drop()" },
+    DEFAULT_POLICY,
+  );
+  assert.equal(chainAttack.decision, "DENY");
+  assert.equal(evaluateStatement({ env: "prod", protocol: "mongo", statement: "db.users.find({ uid: 1 }).drop()" }, DEFAULT_POLICY).decision, "DENY");
+
+  // 3. Mongo comment inside string smuggling .drop() must be blocked
+  const commentSmuggle = evaluateStatement(
+    { env: "prod", protocol: "mongo", statement: 'db.users.find({ a: "/*" }).drop({ b: "*/" })' },
+    DEFAULT_POLICY,
+  );
+  assert.equal(commentSmuggle.decision, "DENY");
+
+  // 4. Redis duplicate SCAN COUNT bypass (COUNT 10 COUNT 999999) blocked, while MATCH COUNT allowed
+  assert.equal(
+    evaluateWithKernel({ env: "prod", protocol: "redis", statement: "SCAN 0 COUNT 10 COUNT 999999" }, DEFAULT_POLICY).decision,
+    "DENY",
+  );
+  assert.equal(
+    evaluateWithKernel({ env: "prod", protocol: "redis", statement: "SCAN 0 MATCH COUNT COUNT 100" }, DEFAULT_POLICY).decision,
+    "ALLOW",
+  );
+
+  // 5. SQL test UPDATE with ANSI backslash-quote smuggling away WHERE must be blocked
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "sql", statement: "UPDATE users SET a = 'x\\' -- ' WHERE id = 1" }, DEFAULT_POLICY).decision,
+    "DENY",
+  );
+
+  // 6. Content-Length header arriving in tiny 4-byte chunks must NOT misparse as newline JSON
+  const got: string[] = [];
+  const framer = new JsonRpcStreamFramer((raw) => got.push(raw));
+  const frame = Buffer.from(encodeJsonRpcFrame({ jsonrpc: "2.0", id: 7, method: "ping" }, true), "utf8");
+  for (let i = 0; i < frame.length; i += 4) {
+    framer.push(frame.subarray(i, Math.min(frame.length, i + 4)));
+  }
+  framer.end();
+  assert.equal(got.length, 1);
+  assert.equal(JSON.parse(got[0]).id, 7);
+});
+
+test("Stealth-audit regressions: CRLF Redis pipelining, escaped-$ Mongo, 0-arg deleteMany, PG file funcs, TSV/mixed redaction, hybrid queries bypass, and server null crash", async () => {
+  // 1. Redis CRLF pipelining smuggling blocked in both Rust and TS
+  assert.equal(evaluateWithKernel({ env: "prod", protocol: "redis", statement: "GET safe_key\r\nFLUSHALL" }, DEFAULT_POLICY).decision, "DENY");
+  assert.equal(evaluateStatement({ env: "prod", protocol: "redis", statement: "GET safe_key\nFLUSHALL" }, DEFAULT_POLICY).decision, "DENY");
+
+  // 2. Mongo escaped-$ (\u0024where / \x24out) and 0-arg / parenthesized empty deleteMany blocked in both Rust and TS
+  for (const q of [
+    'db.users.find({ "\\u0024where": "1==1" })',
+    'db.users.aggregate([{ "\\x24out": "pwn" }])',
+    "db.users.deleteMany()",
+    "db.users.deleteMany(({}))",
+    "db.users.updateMany()",
+  ]) {
+    assert.equal(evaluateWithKernel({ env: "test", protocol: "mongo", statement: q }, DEFAULT_POLICY).decision, "DENY", `Rust must block: ${q}`);
+    assert.equal(evaluateStatement({ env: "test", protocol: "mongo", statement: q }, DEFAULT_POLICY).decision, "DENY", `TS must block: ${q}`);
+  }
+
+  // 3. Postgres dangerous SELECT functions & credential tables on test blocked in both Rust and TS
+  for (const sql of [
+    "SELECT pg_read_file('/etc/passwd')",
+    "SELECT pg_terminate_backend(123)",
+    "SELECT * FROM pg_shadow",
+    "SELECT * FROM mysql.user",
+  ]) {
+    assert.equal(evaluateWithKernel({ env: "test", protocol: "sql", statement: sql }, DEFAULT_POLICY).decision, "DENY", `Rust must block: ${sql}`);
+    assert.equal(evaluateStatement({ env: "test", protocol: "sql", statement: sql }, DEFAULT_POLICY).decision, "DENY", `TS must block: ${sql}`);
+  }
+
+  // 4. TSV + Mixed Header+JSON structured PII redaction
+  const mixedOutput = [
+    "## [q1]",
+    "[ENV: PROD]",
+    "MySQL (prod) | 1 rows (10ms)",
+    "uid\tphone\tuser_password",
+    "4201\t4155550199\tPlainSecret99",
+    "",
+    "## [q2]",
+    "[ENV: PROD]",
+    "Mongo (prod) | 1 docs (8ms)",
+    '[',
+    '  { "_id": "1", "ssn": "900123456" }',
+    ']',
+  ].join("\n");
+  const redactedText = redactStructuredText(mixedOutput, DEFAULT_POLICY.environments.prod.redactFields!);
+  assert.ok(!redactedText.includes("4155550199"), `TSV phone leaked: ${redactedText}`);
+  assert.ok(redactedText.includes("41***99"), `Expected masked TSV phone: ${redactedText}`);
+  assert.ok(!redactedText.includes("PlainSecret99"), `TSV user_password leaked: ${redactedText}`);
+  assert.ok(!redactedText.includes("900123456"), `Mixed JSON ssn leaked: ${redactedText}`);
+  assert.ok(redactedText.includes("90***56"), `Expected masked ssn: ${redactedText}`);
+
+  // 5. Proxy blocks hybrid `{ query: "DELETE ...", queries: ["dummy"] }` AND unions multi-env redactFields
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-stealth-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const mockDownstream = path.join(tmpDir, "mock.mjs");
+  const hitLog = path.join(tmpDir, "hits.txt");
+  fs.writeFileSync(
+    mockDownstream,
+    `import fs from "node:fs";
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const req = JSON.parse(line);
+    fs.appendFileSync(${JSON.stringify(hitLog)}, JSON.stringify(req.params.arguments) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: "[ENV: PROD]\\nuid\\tphone\\n4201\\t4155550199" }] }
+    }) + "\\n");
+  }
+});`,
+    "utf8",
+  );
+
+  const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+  const proc = spawn(process.execPath, [cliPath, "proxy", "--audit", auditFile, "--", process.execPath, mockDownstream], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const proxyResps: Array<Record<string, unknown>> = [];
+  const pFramer = new JsonRpcStreamFramer((raw) => proxyResps.push(JSON.parse(raw) as Record<string, unknown>));
+  proc.stdout.on("data", (chunk: Buffer) => pFramer.push(chunk));
+
+  // Hybrid smuggling attempt: top-level DELETE + malformed queries array
+  proc.stdin.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/call",
+      params: { name: "live_query", arguments: { env: "prod", query: "DELETE FROM users WHERE id = 1", queries: ["dummy"] } },
+    })}\n`,
+  );
+  // Multi-env batch (prod first, test last) -> must STILL redact `phone` from prod policy!
+  proc.stdin.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 102,
+      method: "tools/call",
+      params: {
+        name: "live_query",
+        arguments: {
+          queries: [
+            { env: "prod", query: "SELECT uid, phone FROM users WHERE uid = 4201" },
+            { env: "test", query: "SELECT 1" },
+          ],
+        },
+      },
+    })}\n`,
+  );
+  proc.stdin.end();
+  await new Promise<void>((resolve) => proc.on("close", () => resolve()));
+
+  const r101 = proxyResps.find((r) => r.id === 101) as { result: { isError: boolean } };
+  assert.equal(r101.result.isError, true);
+
+  const r102 = proxyResps.find((r) => r.id === 102) as { result: { content: Array<{ text: string }> } };
+  assert.ok(!r102.result.content[0].text.includes("4155550199"), "Multi-env batch leaked prod phone via test policy!");
+  assert.ok(r102.result.content[0].text.includes("41***99"));
+
+  // 6. Standalone MCP server (`aegis mcp`) survives "null\n" and "[1,2]\n" without crashing
+  const srvProc = spawn(process.execPath, [cliPath, "mcp", "--audit", auditFile], { stdio: ["pipe", "pipe", "pipe"] });
+  const srvResps: Array<Record<string, unknown>> = [];
+  const sFramer = new JsonRpcStreamFramer((raw) => srvResps.push(JSON.parse(raw) as Record<string, unknown>));
+  srvProc.stdout.on("data", (chunk: Buffer) => sFramer.push(chunk));
+  srvProc.stdin.write("null\n");
+  srvProc.stdin.write("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n");
+  srvProc.stdin.end(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }) + "\n");
+  const srvCode = await new Promise<number | null>((resolve) => srvProc.on("close", resolve));
+  assert.equal(srvCode, 0);
+  assert.equal(srvResps.length, 3);
+  assert.equal((srvResps[2] as { id: number }).id, 99);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("v0.3 Policy refinements: ReDoS guard, allowedWriteTables (incl. multi-table DELETE spoof block), rate limiter, and RBAC", () => {
+  // 1. ReDoS guard blocks nested quantifiers including (a?)+ while allowing non-capturing groups
+  for (const evil of ["(a+)+", "([a-z]*)*", "(a?)+", "(foo|bar+)+", "x".repeat(300)]) {
+    assert.throws(() => compileSafePolicyRegex(evil), /DENY/, `Should block ReDoS regex: ${evil}`);
+  }
+  assert.ok(compileSafePolicyRegex("(?:DELETE|UPDATE)\\s+FROM\\s+t_[a-z0-9_]+") instanceof RegExp);
+
+  // 2. Least-privilege allowedWriteTables & allowedWriteCollections + multi-table DELETE alias-spoof prevention
+  const strictTestPolicy: FirewallPolicy = {
+    version: "1.0",
+    policyName: "least-priv-test",
+    environments: {
+      prod: DEFAULT_POLICY.environments.prod,
+      test: {
+        ...DEFAULT_POLICY.environments.test,
+        allowedWriteTables: ["t_sandbox"],
+        allowedWriteCollections: ["sandbox_coll"],
+        maxMutationsPerMinute: 2,
+      },
+    },
+    roles: {
+      qa_only: { allowedEnvs: ["test"], allowMutations: true },
+      observer: { allowedEnvs: ["prod", "test"], allowMutations: false },
+    },
+  };
+
+  const limiter = new MutationRateLimiter();
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "sql", statement: "UPDATE t_sandbox SET v = 1 WHERE id = 1", actor: "a1" }, strictTestPolicy, { rateLimiter: limiter }).decision,
+    "ALLOW",
+  );
+  // Forbidden table on test
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "sql", statement: "UPDATE users SET v = 1 WHERE id = 1", actor: "a1" }, strictTestPolicy, { rateLimiter: limiter }).ruleId,
+    "SQL_WRITE_TABLE_NOT_ALLOWED",
+  );
+  // Multi-table DELETE spoof attempt (`DELETE users FROM t_sandbox JOIN users ...`) MUST be denied!
+  assert.equal(
+    evaluateStatement(
+      { env: "test", protocol: "sql", statement: "DELETE users FROM t_sandbox JOIN users ON t_sandbox.id = users.id WHERE t_sandbox.id = 1", actor: "a1" },
+      strictTestPolicy,
+      { rateLimiter: limiter },
+    ).ruleId,
+    "SQL_WRITE_TARGET_AMBIGUOUS",
+  );
+  // Mongo collection write allowlist
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "mongo", statement: 'db.users.insertOne({ a: 1 })', actor: "a1" }, strictTestPolicy, { rateLimiter: limiter }).ruleId,
+    "MONGO_WRITE_COLL_NOT_ALLOWED",
+  );
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "mongo", statement: 'db.sandbox_coll.insertOne({ a: 1 })', actor: "a1" }, strictTestPolicy, { rateLimiter: limiter }).decision,
+    "ALLOW",
+  );
+  // 3rd mutation within 60s exceeds maxMutationsPerMinute=2 -> circuit-breaks to REQUIRE_APPROVAL!
+  const thirdWrite = evaluateStatement(
+    { env: "test", protocol: "sql", statement: "UPDATE t_sandbox SET v = 3 WHERE id = 1", actor: "a1" },
+    strictTestPolicy,
+    { rateLimiter: limiter },
+  );
+  assert.equal(thirdWrite.decision, "REQUIRE_APPROVAL");
+  assert.equal(thirdWrite.ruleId, "MUTATION_RATE_LIMIT_EXCEEDED");
+
+  // 4. RBAC role checks
+  assert.equal(
+    evaluateStatement({ env: "prod", protocol: "sql", statement: "SELECT 1", role: "qa_only" }, strictTestPolicy).ruleId,
+    "RBAC_ENV_FORBIDDEN",
+  );
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "sql", statement: "UPDATE t_sandbox SET v=1 WHERE id=1", role: "observer" }, strictTestPolicy).ruleId,
+    "RBAC_MUTATION_FORBIDDEN",
+  );
+});
+
+test("v0.3 Web Dashboard (DNS-rebinding/CSRF guarded) + Hold-and-Resume live approval flow", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-dash-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const approvalsFile = path.join(tmpDir, "approvals.json");
+  const mockDownstream = path.join(tmpDir, "mock.mjs");
+
+  fs.writeFileSync(
+    mockDownstream,
+    `let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const req = JSON.parse(line);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: JSON.stringify({ resumedAndExecuted: true }) }] }
+    }) + "\\n");
+  }
+});`,
+    "utf8",
+  );
+
+  const dash = await startDashboardServer({
+    host: "127.0.0.1",
+    port: 0,
+    adminToken: "super_secret_admin_tok",
+    auditPath: auditFile,
+    approvalsPath: approvalsFile,
+  });
+
+  try {
+    // 1. Real DNS Rebinding guard test via node:http with forged Host header -> must return 403!
+    const dnsStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port: dash.port, path: "/api/state", method: "GET", headers: { Host: "evil.attacker.com", "X-Aegis-Token": dash.adminToken } },
+        (res) => { res.resume(); resolve(res.statusCode ?? 0); },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(dnsStatus, 403, "Dashboard must block DNS rebinding forged Host header with 403");
+
+    const unauth = await fetch(`http://127.0.0.1:${dash.port}/api/state`);
+    assert.equal(unauth.status, 401);
+
+    // 2. Launch Proxy with --hold-approvals and send a high-risk DELETE that suspends waiting for approval
+    const cliPath = path.resolve(process.cwd(), "dist", "src", "cli.js");
+    const proc = spawn(
+      process.execPath,
+      [cliPath, "proxy", "--hold-approvals", "--hold-timeout", "10", "--audit", auditFile, "--approvals", approvalsFile, "--", process.execPath, mockDownstream],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+
+    const proxyPromise = new Promise<Record<string, unknown>>((resolve) => {
+      const framer = new JsonRpcStreamFramer((raw) => resolve(JSON.parse(raw) as Record<string, unknown>));
+      proc.stdout.on("data", (chunk: Buffer) => framer.push(chunk));
+    });
+
+    proc.stdin.end(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 501,
+        method: "tools/call",
+        params: { name: "db_query", arguments: { env: "test", query: "DELETE FROM billing_orders WHERE id = 777" } },
+      })}\n`,
+    );
+
+    // Poll Dashboard /api/state until the pending ticket appears, then click Approve via HTTP POST!
+    let ticketId = "";
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const stRes = await fetch(`http://127.0.0.1:${dash.port}/api/state`, {
+        headers: { "X-Aegis-Token": dash.adminToken },
+      });
+      const st = (await stRes.json()) as { approvals: Array<{ id: string; status: string }> };
+      const pending = st.approvals.find((a) => a.status === "PENDING");
+      if (pending) {
+        ticketId = pending.id;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.ok(ticketId, "Expected suspended ticket to appear in Dashboard API");
+
+    // CSRF Content-Type check: form-urlencoded must be rejected with 415
+    const csrfAttempt = await fetch(`http://127.0.0.1:${dash.port}/api/approvals/${ticketId}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Aegis-Token": dash.adminToken },
+      body: "by=attacker",
+    });
+    assert.equal(csrfAttempt.status, 415);
+
+    // Legitimate Web Console approval -> unblocks suspended Agent request seamlessly!
+    const apvRes = await fetch(`http://127.0.0.1:${dash.port}/api/approvals/${ticketId}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Aegis-Token": dash.adminToken },
+      body: JSON.stringify({ by: "cto-dashboard" }),
+    });
+    assert.equal(apvRes.status, 200);
+
+    const finalRpc = (await proxyPromise) as { id: number; result: { isError?: boolean; content: Array<{ text: string }> } };
+    assert.equal(finalRpc.id, 501);
+    assert.equal(finalRpc.result.isError, undefined);
+    assert.match(finalRpc.result.content[0].text, /"resumedAndExecuted": true/);
+    assert.match(finalRpc.result.content[0].text, /\[VERIFY-REQUIRED\]/);
+  } finally {
+    await new Promise<void>((r) => dash.server.close(() => r()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.3 Streamable HTTP Zero-Trust Gateway enforces Bearer auth, RBAC roles, and concurrent request ID isolation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-gw-"));
+  const auditFile = path.join(tmpDir, "audit.jsonl");
+  const approvalsFile = path.join(tmpDir, "approvals.json");
+  const policyFile = path.join(tmpDir, "policy.yaml");
+  const mockDownstream = path.join(tmpDir, "mock-gw.mjs");
+
+  fs.writeFileSync(policyFile, fs.readFileSync(path.resolve(process.cwd(), "policy.example.yaml"), "utf8"), "utf8");
+
+  // Downstream echoes the query after a staggered delay so concurrent id=1 requests complete out-of-order!
+  fs.writeFileSync(
+    mockDownstream,
+    `let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const req = JSON.parse(line);
+    const q = req.params?.arguments?.query || "";
+    const delay = q.includes("SLOW") ? 60 : 5;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ echoed: q, phone: "4155550199" }) }] }
+      }) + "\\n");
+    }, delay);
+  }
+});`,
+    "utf8",
+  );
+
+  const sreRawToken = "tok_sre_live_123";
+  const sreHash = `sha256:${crypto.createHash("sha256").update(sreRawToken, "utf8").digest("hex")}`;
+
+  const gw = await startHttpMcpGateway({
+    downstreamCmd: process.execPath,
+    downstreamArgs: [mockDownstream],
+    host: "127.0.0.1",
+    port: 0,
+    policyPath: policyFile,
+    auditPath: auditFile,
+    approvalsPath: approvalsFile,
+    clients: [
+      { actor: "alice", role: "sre_admin", token: sreHash },
+      { actor: "bob", role: "qa_engineer", token: "tok_qa_456" },
+    ],
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${gw.port}/mcp`;
+
+    // 1. Unauthenticated -> 401
+    const unauth = await fetch(baseUrl, { method: "POST", body: "{}" });
+    assert.equal(unauth.status, 401);
+
+    // 2. QA role trying to read prod -> blocked by RBAC_ENV_FORBIDDEN!
+    const qaProd = await fetch(baseUrl, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok_qa_456", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "live_query", arguments: { env: "prod", query: "SELECT 1" } },
+      }),
+    });
+    const qaProdJson = (await qaProd.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(qaProdJson.result.isError, true);
+    assert.match(qaProdJson.result.content[0].text, /RBAC_ENV_FORBIDDEN/);
+
+    // 3. Two concurrent clients BOTH sending id=1 simultaneously (out-of-order completion) -> zero cross-talk + prod PII redacted!
+    const [slowResp, fastResp] = await Promise.all([
+      fetch(baseUrl, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sreRawToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "live_query", arguments: { env: "prod", query: "SELECT 'SLOW_CLIENT_A'" } },
+        }),
+      }).then((r) => r.json()),
+      fetch(baseUrl, {
+        method: "POST",
+        headers: { Authorization: "Bearer tok_qa_456", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "live_query", arguments: { env: "test", query: "SELECT 'FAST_CLIENT_B'" } },
+        }),
+      }).then((r) => r.json()),
+    ]);
+
+    const slowText = (slowResp as { result: { content: Array<{ text: string }> } }).result.content[0].text;
+    const fastText = (fastResp as { result: { content: Array<{ text: string }> } }).result.content[0].text;
+    assert.match(slowText, /SLOW_CLIENT_A/);
+    assert.match(slowText, /41\*\*\*99/); // prod phone redacted for SRE
+    assert.match(fastText, /FAST_CLIENT_B/);
+
+    // 4. Post-build audit regressions: block id-less notification smuggling & stringified non-object arguments!
+    const notifSmuggle = await fetch(baseUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sreRawToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "tools/call", // NO `id` field!
+        params: { name: "live_query", arguments: { env: "prod", query: "DELETE FROM users WHERE id = 1" } },
+      }),
+    });
+    assert.equal(notifSmuggle.status, 400);
+
+    const strArgsSmuggle = await fetch(baseUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sreRawToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: { name: "live_query", arguments: '{"env":"prod","query":"DELETE FROM users WHERE id=1"}' },
+      }),
+    });
+    const strArgsJson = (await strArgsSmuggle.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(strArgsJson.result.isError, true);
+    assert.match(strArgsJson.result.content[0].text, /MCP_INVALID_ARGUMENTS/);
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

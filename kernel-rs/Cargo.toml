@@ -1,0 +1,11 @@
+[package]
+name = "aegis-kernel"
+version = "0.1.0"
+edition = "2021"
+authors = ["Sean Yates"]
+description = "Deterministic zero-dependency policy kernel for AegisMCP (swappable with Verus/Rattle verified binary)"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
