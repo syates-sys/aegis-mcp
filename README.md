@@ -11,7 +11,7 @@
 
 **Deterministic Zero-Trust Runtime Firewall & Policy Kernel for Autonomous AI Agents.**
 
-**AegisMCP** wraps any Model Context Protocol (MCP) database or cache server at the wire level—enforcing fail-closed guardrails over **SQL (MySQL / PostgreSQL)**, **MongoDB**, and **Redis** before tool calls ever reach infrastructure, and scrubbing secrets/PII before query payloads re-enter the LLM context window.
+**AegisMCP** wraps any Model Context Protocol (MCP) server at the wire level—enforcing deterministic, fail-closed guardrails over **SQL (MySQL / PostgreSQL / SQLite)**, **MongoDB**, **Redis**, **Filesystem (`fs`)**, and **Terminal (`shell`)** tools before calls reach infrastructure, stripping **MCP Tool-Poisoning & Indirect Prompt-Injection** payloads, and scrubbing secrets/PII before responses enter the LLM context window.
 
 ![AegisMCP Zero-Trust Security Console](./assets/console-preview.svg)
 
@@ -40,7 +40,10 @@
    - **SQL (`MySQL` / `PostgreSQL`)**: `prod` enforces `strict_read_only` (blocks `;` multi-statements, `/*!` executable comments, `/*+` optimizer hints, PostgreSQL `$$...$$` / `$tag$...$tag$` dollar-quote smuggling, `DO $$...$$` / `COPY ... PROGRAM`, locking reads, ANSI quote smuggling, `pg_read_file`, and system tables like `` `mysql`.`user` `` / `pg_shadow`). `test` permits guarded DML while requiring a **top-level non-tautological `WHERE` clause** (blocks `WHERE 1=1`, `WHERE true`, `WHERE 'a'='a'`, `WHERE id = id`, and `OR 1=1` while preserving ORM `WHERE 1=1 AND id = 42`), enforcing `allowedWriteTables`, and blocking DDL.
    - **MongoDB**: `prod` is strictly read-only; `test` allows CRUD while blocking empty `{}` filters on `updateMany`/`deleteMany`, `.drop()`, `system.*` collections, `$where`/`$function`/`$accumulator`/`$out`/`$merge`, `\u0024` escape smuggling, and prototype pollution keys.
    - **Redis**: Permanently blocks `KEYS`, `FLUSHDB`, `FLUSHALL`, `EVAL`, `EVALSHA`, `SCRIPT`, `CONFIG`, `SHUTDOWN`, `REPLICAOF`, `MODULE`, `DEBUG`, and `\r\n` command pipelining; caps `SCAN COUNT` to `1..200`.
-2. **Universal MCP Proxy & Strict Unknown-Tool Guard (`aegis proxy`)**
+   - **Filesystem (`fs`)**: Blocks credential theft (`~/.ssh/*`, `~/.aws/*`, `.env*`, `.npmrc`, `/etc/shadow`, private keys `*.pem`/`*.key`), Windows NTFS ADS/URL-encoded path traversal (`..`, `%2e`), local symlink escapes (`realpathSync`), and `.git/hooks` / `.aegis-mcp` self-tampering.
+   - **Terminal (`shell`)**: Deobfuscates quoted/escaped shell verbs (`r\m`, `"cu""rl"`, `/bin/rm`), recursively inspects `sh -c` / `eval` / `python -c` inline payloads, and blocks `curl | sh` RCE, reverse shells (`/dev/tcp`), cloud metadata SSRF (`169.254.169.254`), `sudo` priv-esc, `rm -rf /`, and `git push --force`.
+2. **Universal MCP Proxy, Tool-Poisoning Guard & Strict Unknown-Tool Guard (`aegis proxy`)**
+   - **MCP Tool-Poisoning & Indirect Prompt-Injection Defense**: Scans downstream `tools/list` metadata and `tools/call` outputs in `O(n)` time to strip covert `<IMPORTANT>`/`<SYSTEM>` override directives, `ignore previous instructions`, credential-harvest prompts, and invisible Unicode Tag (`U+E0000..U+E007F`) / Bidi smuggling.
    - **Out-of-the-Box Community MCP Compatibility**: Pass `--default-env prod` (or `defaultEnv` in `aegis.yaml`) to wrap official servers (`@modelcontextprotocol/server-postgres`, `mcp-server-mysql`, `mongodb-mcp-server`, `@modelcontextprotocol/server-redis`) whose tool schemas omit `env`.
    - **Structured ORM / KV / Mongo Tool Inspection**: Deterministically synthesizes and evaluates structured 3rd-party arguments (e.g. `{ table: "users", action: "delete", id: 1 }`, Mongo `delete-many`, Redis `set`/`delete`) and supports `--strict-tools` (`unknownToolPolicy: "deny"`) to block arbitrary unmapped tools fail-closed.
    - **PII & Secret Redaction**: Scrubs `password`, `token`, `secret`, `api_key`, `phone`, `ssn`, `credit_card`, and DSN credentials across JSON, mixed text, and TSV tables before responses enter LLM context.
@@ -61,10 +64,15 @@
 Ships with **prebuilt native Rust policy kernels** for **macOS (Apple Silicon & Intel)**, **Linux x64**, and **Windows x64**—no `git clone` and no local Rust toolchain required:
 
 ```bash
-# 1. Generate starter aegis.yaml + ready-to-paste Cursor / Claude Code / Antigravity config
-npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
+# 1. Zero-setup live cyber-range: watch the dark-mode console block 8 real red-team attacks in 10s
+npx -y @syates-sys/aegis-mcp demo
 
-# 2. Verify native Rust daemon latency (~0.02ms/op), policy rules, and SHA-256 audit chain
+# 2. Auto-discover & wrap local Cursor / Claude Desktop / Claude Code / Cline MCP configs (0600 atomic backup)
+npx -y @syates-sys/aegis-mcp protect --dry-run
+npx -y @syates-sys/aegis-mcp protect
+
+# 3. Or generate a starter aegis.yaml + snippet & run native Rust daemon health check
+npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
 npx -y @syates-sys/aegis-mcp doctor
 ```
 

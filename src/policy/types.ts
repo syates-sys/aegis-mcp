@@ -1,4 +1,4 @@
-export type FirewallProtocol = "sql" | "mongo" | "redis";
+export type FirewallProtocol = "sql" | "mongo" | "redis" | "fs" | "shell";
 export type PolicyMode = "strict_read_only" | "guarded_crud";
 export type DecisionKind = "ALLOW" | "DENY" | "REQUIRE_APPROVAL";
 
@@ -27,6 +27,12 @@ export interface EnvironmentPolicy {
   requireNonEmptyFilterOnMongoMany?: boolean;
   blockMongoDrop?: boolean;
   blockedRedisCommands?: string[];
+  /** Optional blocked filesystem path substrings/prefixes for `fs` protocol. */
+  blockedPaths?: string[];
+  /** Optional strict allowlist of writable directory prefixes for `fs` protocol in guarded_crud mode. */
+  allowedWritePaths?: string[];
+  /** Scrub or block MCP tool-poisoning & indirect prompt-injection payloads in downstream responses (default true). */
+  guardPromptInjection?: boolean;
   requireApprovalPatterns?: string[];
 }
 

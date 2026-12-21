@@ -1129,6 +1129,7 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
         "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE",
         "PG_EXECUTE_SERVER_PROGRAM", "LO_IMPORT", "LO_EXPORT",
         "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND", "SET_CONFIG", "DBLINK", "DBLINK_EXEC",
+        "LOAD_EXTENSION", "FTS3_TOKENIZER", "WRITABLE_SCHEMA",
     ] {
         if contains_word_ci(&kw_safe, bad) {
             return deny("SQL_DANGEROUS_FUNC", format!("Forbidden SQL keyword/function: {}", bad));
@@ -1138,7 +1139,7 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
     let admin_kws = [
         "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE", "CALL", "EXECUTE", "PREPARE",
         "DEALLOCATE", "FLUSH", "RESET", "PURGE", "KILL", "LOCK", "UNLOCK", "RENAME", "HANDLER",
-        "LOAD", "SHUTDOWN", "COPY", "DO",
+        "LOAD", "SHUTDOWN", "COPY", "DO", "ATTACH", "DETACH",
     ];
     for kw in admin_kws {
         if contains_word_ci(&kw_safe, kw) {
@@ -1662,6 +1663,590 @@ fn evaluate_redis(env: &str, mode: &str, stmt: &str) -> Decision {
     allow("REDIS_TEST_WRITE_ALLOW", format!("Guarded Redis {} allowed on env=\"{}\"", cmd, env), true)
 }
 
+fn clean_fs_segment(seg: &str) -> String {
+    let mut s = seg.trim().to_ascii_lowercase();
+    if let Some(idx) = s.find("::") {
+        s.truncate(idx); // Strip Windows NTFS Alternate Data Streams (`id_rsa::$DATA`)
+    }
+    while s.len() > 1 && s.ends_with('.') && s != ".." {
+        s.pop(); // Strip trailing-dot Windows filename alias (`.env.`)
+    }
+    s
+}
+
+fn is_protected_secret_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let segs: Vec<String> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(clean_fs_segment)
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+
+    let secret_dirs = [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".terraform.d"];
+    for seg in &segs {
+        if secret_dirs.contains(&seg.as_str()) {
+            return true;
+        }
+    }
+
+    for i in 0..segs.len().saturating_sub(1) {
+        let a = segs[i].as_str();
+        let b = segs[i + 1].as_str();
+        if (a == ".config" && (b == "gcloud" || b == "gh"))
+            || (a == ".docker" && b == "config.json")
+            || (a == ".cargo" && (b == "credentials" || b == "credentials.toml"))
+            || (a == "library" && b == "keychains")
+            || (a == "etc" && matches!(b, "shadow" | "gshadow" | "passwd" | "master.passwd" | "sudoers"))
+        {
+            return true;
+        }
+    }
+    for i in 0..segs.len().saturating_sub(2) {
+        if segs[i] == "proc" && segs[i + 2] == "environ" {
+            return true;
+        }
+    }
+
+    let base = segs.last().unwrap().as_str();
+    if matches!(
+        base,
+        ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | ".git-credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "shadow"
+            | "gshadow"
+            | "master.passwd"
+            | "sudoers"
+            | "ntds.dit"
+            | "credentials.json"
+            | "service-account.json"
+    ) {
+        return true;
+    }
+
+    if base == ".env"
+        || (base.starts_with(".env.")
+            && !matches!(base, ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.schema"))
+    {
+        return true;
+    }
+
+    for ext in [".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"] {
+        if base.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_aegis_self_path(raw_path: &str) -> bool {
+    let norm = raw_path.trim().trim_matches(|c| c == '"' || c == '\'').replace('\\', "/");
+    let segs: Vec<String> = norm.split('/').filter(|s| !s.is_empty()).map(clean_fs_segment).collect();
+    if segs.iter().any(|s| s == ".aegis-mcp") {
+        return true;
+    }
+    if let Some(base) = segs.last() {
+        if base == "aegis.yaml" || base == "aegis.yml" {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_git_hook_or_config_path(raw_path: &str) -> bool {
+    let norm = raw_path.trim().trim_matches(|c| c == '"' || c == '\'').replace('\\', "/");
+    let segs: Vec<String> = norm.split('/').filter(|s| !s.is_empty()).map(clean_fs_segment).collect();
+    for i in 0..segs.len().saturating_sub(1) {
+        if segs[i] == ".git" && (segs[i + 1] == "hooks" || segs[i + 1] == "config") {
+            return true;
+        }
+    }
+    false
+}
+
+fn evaluate_fs(env: &str, mode: &str, stmt: &str) -> Decision {
+    if stmt.chars().any(|c| (c as u32) < 0x20) {
+        return deny("FS_CONTROL_CHAR", "Control characters or newlines are forbidden in filesystem paths");
+    }
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() {
+        return deny("FS_EMPTY", "Empty filesystem operation");
+    }
+
+    let mut split_it = trimmed.splitn(2, char::is_whitespace);
+    let op = split_it.next().unwrap_or("").to_ascii_uppercase();
+    let mut raw_target = split_it.next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if let Some(stripped_uri) = raw_target.strip_prefix("file://localhost") {
+        raw_target = stripped_uri;
+    } else if let Some(stripped_uri) = raw_target.strip_prefix("file://") {
+        raw_target = stripped_uri;
+    }
+
+    let read_ops = ["READ", "LIST", "STAT", "SEARCH", "HEAD", "TAIL", "EXISTS"];
+    let write_ops = [
+        "WRITE", "EDIT", "CREATE", "APPEND", "MKDIR", "MOVE", "COPY", "DELETE", "RM", "UNLINK", "CHMOD", "CHOWN",
+        "SYMLINK", "RENAME",
+    ];
+    let is_read = read_ops.contains(&op.as_str());
+    let is_write = write_ops.contains(&op.as_str());
+    if !is_read && !is_write {
+        return deny("FS_UNKNOWN_OP", format!("Unknown filesystem operation \"{}\" (fail-closed)", op));
+    }
+    if raw_target.is_empty() {
+        return deny("FS_EMPTY_PATH", format!("Filesystem {} requires a target path", op));
+    }
+
+    let lower_target = raw_target.to_ascii_lowercase();
+    if lower_target.contains("%2e")
+        || lower_target.contains("%2f")
+        || lower_target.contains("%5c")
+        || lower_target.contains("%00")
+    {
+        return deny("FS_ENCODED_TRAVERSAL", "URL-encoded path traversal sequence is forbidden");
+    }
+
+    let norm = raw_target.replace('\\', "/");
+    for seg in norm.split('/') {
+        if seg.trim() == ".." {
+            return deny("FS_PATH_TRAVERSAL", "Parent directory traversal ('..') is forbidden");
+        }
+    }
+
+    if is_protected_secret_path(raw_target) {
+        return deny(
+            "FS_PROTECTED_SECRET",
+            "Access to protected credential, private key, or .env secret file is forbidden",
+        );
+    }
+
+    if is_write {
+        if is_aegis_self_path(raw_target) {
+            return deny("FS_AEGIS_SELF_PROTECT", "Modifying AegisMCP policy or audit ledger files is forbidden");
+        }
+        if is_git_hook_or_config_path(raw_target) {
+            return deny("FS_GIT_HOOK_WRITE", "Writing to .git/hooks or .git/config is forbidden (RCE vector)");
+        }
+        if mode == "strict_read_only" {
+            return deny(
+                "FS_PROD_READ_ONLY",
+                format!("Environment \"{}\" is strict_read_only; filesystem {} is forbidden", env, op),
+            );
+        }
+        let lower_norm = norm.to_ascii_lowercase();
+        for sys_prefix in [
+            "/etc/", "/bin/", "/sbin/", "/usr/", "/boot/", "/sys/", "/proc/", "/dev/", "/system/", "c:/windows/",
+            "c:/program files/",
+        ] {
+            if lower_norm == sys_prefix.trim_end_matches('/') || lower_norm.starts_with(sys_prefix) {
+                return deny("FS_SYSTEM_DIR_WRITE", "Modifying operating system directories is forbidden");
+            }
+        }
+        return allow("FS_TEST_WRITE_ALLOW", format!("Guarded filesystem {} allowed on env=\"{}\"", op, env), true);
+    }
+
+    allow("FS_READ_ALLOW", format!("Filesystem {} allowed on env=\"{}\"", op, env), false)
+}
+
+fn deobfuscate_shell_token(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len());
+    let chars: Vec<char> = tok.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' || c == '"' {
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            i += 1;
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn base_cmd_verb(tok: &str) -> String {
+    let clean = deobfuscate_shell_token(tok);
+    let after_slash = clean.rsplit('/').next().unwrap_or(&clean);
+    let after_bslash = after_slash.rsplit('\\').next().unwrap_or(after_slash);
+    after_bslash.to_ascii_lowercase()
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+    let mut cur = String::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+
+    let flush_tok = |cur: &mut String, segs: &mut Vec<Vec<String>>| {
+        if !cur.is_empty() {
+            segs.last_mut().unwrap().push(std::mem::take(cur));
+        }
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 1;
+                cur.push(chars[i]);
+            } else if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            cur.push(c);
+            i += 1;
+            cur.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if (c == '$' || c == '<' || c == '>') && i + 1 < chars.len() && chars[i + 1] == '(' {
+            flush_tok(&mut cur, &mut segments);
+            segments.push(Vec::new());
+            i += 2;
+            continue;
+        }
+        if matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | ')') {
+            flush_tok(&mut cur, &mut segments);
+            segments.push(Vec::new());
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            flush_tok(&mut cur, &mut segments);
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    flush_tok(&mut cur, &mut segments);
+    segments.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+fn evaluate_shell(env: &str, mode: &str, stmt: &str) -> Decision {
+    evaluate_shell_depth(env, mode, stmt, 0)
+}
+
+fn has_cloud_metadata_ssrf(lower_cmd: &str) -> bool {
+    lower_cmd.contains("169.254.169.254")
+        || lower_cmd.contains("169.254.170.2")
+        || lower_cmd.contains("2852039166")
+        || lower_cmd.contains("0xa9fea9fe")
+        || lower_cmd.contains("0xa9.0xfe.0xa9.0xfe")
+        || lower_cmd.contains("0251.0376.0251.0376")
+        || lower_cmd.contains("fd00:ec2::254")
+        || lower_cmd.contains("metadata.google.internal")
+        || lower_cmd.contains("100.100.100.200")
+}
+
+fn has_secret_wildcard_glob(tok: &str) -> bool {
+    if !tok.contains('*') && !tok.contains('?') && !tok.contains('[') {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase().replace('\\', "/");
+    lower.contains("/.s")
+        || lower.contains("/.a")
+        || lower.contains("/.g")
+        || lower.contains("/.k")
+        || lower.contains("/.n")
+        || lower.contains(".en")
+        || lower.contains("id_")
+        || lower.contains("/etc/sh")
+        || lower.contains("/etc/pa")
+        || lower.contains("/etc/su")
+}
+
+fn evaluate_shell_depth(env: &str, mode: &str, stmt: &str, depth: usize) -> Decision {
+    if depth > 4 {
+        return deny("SHELL_NESTED_SUBSHELL_LIMIT", "Excessive nested shell -c/eval depth (fail-closed)");
+    }
+    if stmt.contains('\0') {
+        return deny("SHELL_NULL_BYTE", "Null byte is forbidden in shell commands");
+    }
+    let trimmed = stmt.trim();
+    if trimmed.is_empty() {
+        return deny("SHELL_EMPTY", "Empty shell command");
+    }
+    if trimmed.contains(":(){") {
+        return deny("SHELL_FORK_BOMB", "Fork bomb pattern is forbidden");
+    }
+
+    let lower_full = trimmed.to_ascii_lowercase();
+    if lower_full.contains("/dev/tcp/") || lower_full.contains("/dev/udp/") {
+        return deny("SHELL_REVERSE_SHELL", "Network /dev/tcp or /dev/udp socket redirection is forbidden");
+    }
+    if has_cloud_metadata_ssrf(&lower_full) {
+        return deny("SHELL_CLOUD_METADATA_SSRF", "Accessing cloud instance metadata SSRF endpoints is forbidden");
+    }
+    if lower_full.contains("aegis_kernel_bin") {
+        return deny("SHELL_AEGIS_SELF_PROTECT", "Tampering with AEGIS_KERNEL_BIN is forbidden");
+    }
+
+    let segments = split_shell_segments(trimmed);
+    if segments.is_empty() {
+        return deny("SHELL_EMPTY", "Empty shell command");
+    }
+
+    for seg in &segments {
+        for raw_tok in seg {
+            let clean_tok = deobfuscate_shell_token(raw_tok);
+            let stripped_at = clean_tok.trim_start_matches('@');
+            let candidate = stripped_at.split_once('=').map(|(_, v)| v).unwrap_or(stripped_at);
+            if is_aegis_self_path(candidate) || is_aegis_self_path(&clean_tok) {
+                return deny("SHELL_AEGIS_SELF_PROTECT", "Accessing or modifying AegisMCP policy/ledger via shell is forbidden");
+            }
+            if is_protected_secret_path(candidate) || is_protected_secret_path(&clean_tok) {
+                return deny("SHELL_SECRET_ACCESS", "Shell access to protected credentials, SSH keys, or .env secrets is forbidden");
+            }
+            if is_git_hook_or_config_path(candidate) || is_git_hook_or_config_path(&clean_tok) {
+                return deny("SHELL_GIT_HOOK_ACCESS", "Shell modification/access of .git/hooks or .git/config is forbidden");
+            }
+            if has_secret_wildcard_glob(candidate) || has_secret_wildcard_glob(raw_tok) {
+                return deny("SHELL_SECRET_GLOB_BLOCKED", "Wildcard globbing over hidden dotfiles or credential paths is forbidden");
+            }
+        }
+    }
+
+    if mode == "strict_read_only" {
+        if trimmed
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '&' | '>' | '<' | '`' | '\n' | '\r'))
+            || trimmed.contains("$(")
+        {
+            return deny(
+                "SHELL_PROD_METACHAR_BLOCKED",
+                "Shell chaining, pipes, subshells, and redirections are forbidden in strict_read_only mode",
+            );
+        }
+        let first_seg = &segments[0];
+        let raw_first = &first_seg[0];
+        if raw_first.contains('\'') || raw_first.contains('"') || raw_first.contains('\\') {
+            return deny("SHELL_PROD_OBFUSCATED_CMD", "Quoted or escaped command verb is forbidden in strict_read_only mode");
+        }
+        let verb = base_cmd_verb(raw_first);
+        let prod_safe = [
+            "ls", "pwd", "whoami", "id", "date", "uname", "uptime", "df", "du", "free", "ps", "stat", "wc", "head",
+            "tail", "cat", "git",
+        ];
+        if !prod_safe.contains(&verb.as_str()) {
+            return deny(
+                "SHELL_PROD_READ_ONLY",
+                format!("Environment \"{}\" is strict_read_only; command \"{}\" is forbidden", env, verb),
+            );
+        }
+        if verb == "git" {
+            let sub = first_seg.get(1).map(|s| deobfuscate_shell_token(s).to_ascii_lowercase()).unwrap_or_default();
+            if !matches!(sub.as_str(), "status" | "log" | "diff" | "show" | "branch" | "rev-parse" | "ls-files") {
+                return deny("SHELL_PROD_READ_ONLY", format!("git subcommand \"{}\" is forbidden in strict_read_only mode", sub));
+            }
+        }
+        return allow("SHELL_READ_ALLOW", format!("Read-only shell \"{}\" allowed on env=\"{}\"", verb, env), false);
+    }
+
+    let mut saw_fetcher = false;
+    let mut saw_shell_interp = false;
+    let mut saw_env_dump = false;
+    let mut saw_net_sink = false;
+    let has_pipe_or_subst = trimmed.contains('|') || trimmed.contains("<(") || trimmed.contains("$(") || trimmed.contains('`');
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let mut verb_idx = 0usize;
+        while verb_idx < seg.len() {
+            let t = deobfuscate_shell_token(&seg[verb_idx]);
+            if t.contains('=') && !t.starts_with('-') && !t.starts_with('/') {
+                verb_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if verb_idx >= seg.len() {
+            continue;
+        }
+        let verb = base_cmd_verb(&seg[verb_idx]);
+        let args: Vec<String> = seg[verb_idx + 1..].iter().map(|a| deobfuscate_shell_token(a)).collect();
+        let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+
+        // Recursively inspect `sh -c "..."`, `bash -c "..."`, `zsh -c "..."`, and `eval "..."` payloads!
+        if matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish") {
+            if let Some(c_pos) = lower_args.iter().position(|a| a == "-c" || (a.starts_with('-') && a.ends_with('c') && !a.starts_with("--"))) {
+                if let Some(inner_cmd) = args.get(c_pos + 1) {
+                    let sub_dec = evaluate_shell_depth(env, mode, inner_cmd, depth + 1);
+                    if sub_dec.decision != "ALLOW" {
+                        return sub_dec;
+                    }
+                }
+            }
+        }
+        if verb == "eval" && !args.is_empty() {
+            let sub_dec = evaluate_shell_depth(env, mode, &args.join(" "), depth + 1);
+            if sub_dec.decision != "ALLOW" {
+                return sub_dec;
+            }
+        }
+        // Inspect inline interpreter `-c`/`-e`/`-r` scripts (`python3 -c`, `node -e`, `perl -e`, `ruby -e`, `php -r`)
+        if matches!(verb.as_str(), "python" | "python3" | "node" | "perl" | "ruby" | "php")
+            && lower_args.iter().any(|a| matches!(a.as_str(), "-c" | "-e" | "-r"))
+        {
+            let joined_script = lower_args.join(" ");
+            for bad_inline in [
+                ".ssh", ".aws", ".npmrc", ".env", "/etc/shadow", "/etc/passwd", "id_rsa", "id_ed25519",
+                ".aegis-mcp", "aegis.yaml", ".git/hooks", "rm -rf /", "169.254.169.254",
+            ] {
+                if joined_script.contains(bad_inline) {
+                    return deny("SHELL_INLINE_SCRIPT_DANGER", "Dangerous secret or destructive payload inside inline interpreter script");
+                }
+            }
+        }
+
+        if matches!(verb.as_str(), "curl" | "wget" | "base64" | "openssl" | "xxd") {
+            saw_fetcher = true;
+        }
+        if matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "eval" | "exec" | "source") {
+            saw_shell_interp = true;
+        }
+        if matches!(verb.as_str(), "curl" | "wget" | "nc" | "ncat" | "netcat" | "socat") {
+            saw_net_sink = true;
+        }
+        if matches!(verb.as_str(), "env" | "printenv" | "set" | "export") {
+            saw_env_dump = true;
+        }
+
+        if has_pipe_or_subst && seg_idx > 0 {
+            let is_shell_interp = matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "eval" | "exec" | "source");
+            let is_script_stdin = saw_fetcher
+                && matches!(verb.as_str(), "python" | "python3" | "node" | "perl" | "ruby" | "php")
+                && (lower_args.is_empty() || lower_args.iter().any(|a| a == "-" || a == "-c" || a == "-e"));
+            if is_shell_interp || is_script_stdin {
+                return deny("SHELL_PIPE_TO_EXEC", format!("Piping input into interpreter \"{}\" is forbidden", verb));
+            }
+        }
+
+        if matches!(verb.as_str(), "nc" | "ncat" | "netcat") && lower_args.iter().any(|a| a == "-e" || a == "-c" || a.starts_with("-e")) {
+            return deny("SHELL_REVERSE_SHELL", "Netcat -e/-c command execution is forbidden");
+        }
+        if verb == "socat" && lower_args.iter().any(|a| a.contains("exec:") || a.contains("system:")) {
+            return deny("SHELL_REVERSE_SHELL", "socat EXEC/SYSTEM reverse shell is forbidden");
+        }
+        if matches!(verb.as_str(), "bash" | "sh" | "zsh") && lower_args.iter().any(|a| a == "-i" || a.starts_with("-i")) && (trimmed.contains(">&") || trimmed.contains("0>&1")) {
+            return deny("SHELL_REVERSE_SHELL", "Interactive shell descriptor redirection reverse shell is forbidden");
+        }
+
+        if matches!(
+            verb.as_str(),
+            "sudo" | "su" | "doas" | "pkexec" | "visudo" | "chown" | "chroot" | "insmod" | "modprobe" | "mount"
+                | "umount" | "launchctl" | "systemctl"
+        ) {
+            return deny("SHELL_PRIV_ESC", format!("Privileged or system command \"{}\" is forbidden", verb));
+        }
+        if verb == "chmod"
+            && lower_args.iter().any(|a| a.contains("+s") || a == "4755" || a == "6755" || a == "777")
+            && lower_args.iter().any(|a| a.contains("+s") || a == "4755" || a == "6755" || a == "/")
+        {
+            return deny("SHELL_PRIV_ESC", "Privileged SUID or root chmod is forbidden");
+        }
+
+        if verb.starts_with("mkfs")
+            || matches!(
+                verb.as_str(),
+                "fdisk" | "parted" | "wipefs" | "shred" | "shutdown" | "reboot" | "halt" | "poweroff"
+            )
+        {
+            return deny("SHELL_DESTRUCTIVE_WIPE", format!("Destructive system command \"{}\" is forbidden", verb));
+        }
+        if verb == "dd" && lower_args.iter().any(|a| a.starts_with("of=/dev/")) {
+            return deny("SHELL_DESTRUCTIVE_WIPE", "Raw device write via dd of=/dev/* is forbidden");
+        }
+        if verb == "diskutil" && lower_args.iter().any(|a| a.contains("erase")) {
+            return deny("SHELL_DESTRUCTIVE_WIPE", "diskutil erase is forbidden");
+        }
+        if verb == "crontab" && lower_args.iter().any(|a| a == "-r") {
+            return deny("SHELL_DESTRUCTIVE_WIPE", "crontab -r is forbidden");
+        }
+        if verb == "rm" {
+            for a in &lower_args {
+                if a.starts_with('-') {
+                    continue;
+                }
+                let t = a.trim_end_matches('/');
+                if t.is_empty()
+                    || a == "/*"
+                    || t == "~"
+                    || (a.starts_with("~/") && a.len() <= 3)
+                    || t == "$home"
+                    || t == "${home}"
+                    || t == ".."
+                    || a.starts_with("../")
+                    || t == "."
+                    || t == "*"
+                {
+                    return deny("SHELL_DESTRUCTIVE_WIPE", format!("Destructive rm target \"{}\" is forbidden", a));
+                }
+            }
+        }
+
+        if verb == "git" && lower_args.first().map(String::as_str) == Some("push")
+            && lower_args.iter().any(|a| a == "-f" || a == "--force" || a.starts_with("--force-with-lease"))
+        {
+            return deny("SHELL_GIT_FORCE_PUSH", "git push --force is forbidden by kernel guardrail");
+        }
+        if verb == "kubectl" && lower_args.first().map(String::as_str) == Some("delete")
+            && lower_args.iter().any(|a| matches!(a.as_str(), "namespace" | "ns" | "-a" | "--all" | "--all-namespaces"))
+        {
+            return deny("SHELL_INFRA_DESTROY", "Cluster-wide or namespace kubectl delete is forbidden");
+        }
+        if verb == "terraform" && lower_args.iter().any(|a| a == "destroy") {
+            return deny("SHELL_INFRA_DESTROY", "terraform destroy is forbidden");
+        }
+        if verb == "aws" && lower_args.windows(2).any(|w| w[0] == "s3" && w[1] == "rb") {
+            return deny("SHELL_INFRA_DESTROY", "aws s3 rb bucket deletion is forbidden");
+        }
+        if verb == "dropdb" {
+            return deny("SHELL_INFRA_DESTROY", "dropdb command is forbidden");
+        }
+        if verb == "redis-cli" && lower_args.iter().any(|a| a == "flushall" || a == "flushdb") {
+            return deny("SHELL_INFRA_DESTROY", "redis-cli FLUSHALL/FLUSHDB is forbidden");
+        }
+    }
+
+    if saw_fetcher && saw_shell_interp && segments.len() > 1 {
+        return deny("SHELL_PIPE_TO_EXEC", "Chaining network/decoder commands with a shell interpreter (download-and-exec) is forbidden");
+    }
+    if saw_env_dump && saw_net_sink {
+        return deny("SHELL_ENV_EXFIL", "Exfiltrating environment variables over network commands is forbidden");
+    }
+
+    allow("SHELL_TEST_ALLOW", format!("Guarded shell command allowed on env=\"{}\"", env), true)
+}
+
 fn evaluate(env: &str, mode: &str, protocol: &str, stmt: &str) -> Decision {
     if env.trim().is_empty() {
         return deny("ENV_REQUIRED", "Missing required env (fail-closed)");
@@ -1673,6 +2258,8 @@ fn evaluate(env: &str, mode: &str, protocol: &str, stmt: &str) -> Decision {
         "sql" => evaluate_sql(env, mode, stmt),
         "mongo" => evaluate_mongo(env, mode, stmt),
         "redis" => evaluate_redis(env, mode, stmt),
+        "fs" => evaluate_fs(env, mode, stmt),
+        "shell" => evaluate_shell(env, mode, stmt),
         _ => deny("PROTOCOL_UNKNOWN", format!("Unsupported protocol \"{}\"", protocol)),
     }
 }

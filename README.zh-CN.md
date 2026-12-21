@@ -11,7 +11,7 @@
 
 **面向自主 AI Agent 的确定性零信任运行时防火墙与策略内核。**
 
-**AegisMCP** 在协议层透明包裹任意 Model Context Protocol (MCP) 数据库或缓存服务——在工具调用真正触达基础设施前，通过 **312 KB 零依赖原生 Rust 策略内核**对 **SQL（MySQL / PostgreSQL）**、**MongoDB** 和 **Redis** 强制执行确定性、默认拒绝（Fail-Closed）的安全护栏，并在查询结果回流到大模型上下文前自动完成敏感凭据与 PII 脱敏。
+**AegisMCP** 在协议层透明包裹任意 Model Context Protocol (MCP) 服务——在工具调用真正触达基础设施前，通过 **零依赖原生 Rust 策略内核**对 **SQL（MySQL / PostgreSQL / SQLite）**、**MongoDB**、**Redis**、**文件系统（`fs`）** 和 **终端命令（`shell`）** 强制执行默认拒绝（Fail-Closed）的安全护栏，自动拦截 **MCP 工具投毒（Tool Poisoning）与间接提示词注入**，并在返回结果进入大模型上下文前自动完成敏感凭据与 PII 脱敏。
 
 ![AegisMCP 零信任安全控制台预览](./assets/console-preview.svg)
 
@@ -40,7 +40,10 @@
    - **SQL（MySQL / PostgreSQL）**：`prod` 生产环境强制 `strict_read_only`（拦截 `;` 多语句堆叠、`/*!` 可执行注释、`/*+` 优化器 Hint、PostgreSQL `$$...$$` / `$tag$...$tag$` 美元引号走私、`DO $$...$$` / `COPY ... PROGRAM`、加锁读 `FOR UPDATE`、ANSI 引号走私、`pg_read_file` 及 `` `mysql`.`user` `` / `pg_shadow` 系统表）；`test` 测试环境允许受控 DML，但强制要求**顶层非永真 `WHERE` 条件**（精准拦截 `WHERE 1=1`、`WHERE true`、`WHERE 'a'='a'`、`WHERE id = id` 与 `OR 1=1`，同时兼容 ORM 常见的 `WHERE 1=1 AND id = 42`），支持 `allowedWriteTables` 白名单并禁止 DDL。
    - **MongoDB**：`prod` 绝对只读；`test` 允许受控 CRUD，同时拦截 `updateMany`/`deleteMany` 空条件 `{}`、`.drop()`、`system.*` 系统集合、`$where`/`$function`/`$accumulator`/`$out`/`$merge`、`\u0024` 转义符走私以及原型链污染键。
    - **Redis**：永久封禁 `KEYS`、`FLUSHDB`、`FLUSHALL`、`EVAL`、`EVALSHA`、`SCRIPT`、`CONFIG`、`SHUTDOWN`、`REPLICAOF`、`MODULE`、`DEBUG` 及 `\r\n` 管道注入；强制限制 `SCAN COUNT` 在 `1..200` 范围内。
-2. **通用 MCP 安全代理与未知工具零信任拦截（`aegis proxy`）**
+   - **文件系统（`fs`）**：死死拦住 Agent 偷读 `~/.ssh/*`、`~/.aws/*`、`.env*`、`.npmrc`、`/etc/shadow` 及 `*.pem`/`*.key` 私钥，拦截 `..` / `%2e` / NTFS ADS 穿越、本地软链接越界（`realpathSync`）以及篡改 `.git/hooks` 或 `.aegis-mcp` 自身策略。
+   - **终端命令（`shell`）**：内置引号/转义反混淆（识破 `r\m`、`"cu""rl"`、`/bin/rm`）与 `sh -c` / `eval` / `python -c` 递归拆包，精准拦截 `curl | sh` 远程执行、反弹 Shell（`/dev/tcp`）、云主机元数据 SSRF（`169.254.169.254` / `100.100.100.200`）、`sudo` 提权、`rm -rf /` 与 `git push --force`。
+2. **通用 MCP 安全代理、防工具投毒与未知工具零信任拦截（`aegis proxy`）**
+   - **MCP 工具投毒与间接提示词注入防御（Tool-Poisoning Guard）**：实时扫描下游 `tools/list` 工具描述及查询返回数据，自动剥离隐藏的 `<IMPORTANT>`/`<SYSTEM>` 越权指令、`ignore previous instructions` 以及不可见 Unicode Tag（`U+E0000..U+E007F`）/ Bidi 走私字符。
    - **主流社区 MCP 零改造开箱即用**：通过 `--default-env prod`（或 `aegis.yaml` 中的 `defaultEnv`），无需下游工具具备 `env` 参数即可直接包裹 `@modelcontextprotocol/server-postgres`、`mcp-server-mysql`、`mongodb-mcp-server`、`@modelcontextprotocol/server-redis` 等官方 MCP 服务。
    - **非标准结构化参数与严格模式（`--strict-tools`）**：自动识别并合成 ORM 风格参数（如 `{ table: "users", action: "delete", id: 1 }`）、结构化 Mongo/Redis 工具调用，并支持 `unknownToolPolicy: "deny"` 严格白名单模式，彻底封堵未知参数透传盲区。
    - **全格式返参脱敏**：在数据进入大模型上下文前自动脱敏 JSON、混合文本与 TSV 表格中的 `password`、`token`、`secret`、`api_key`、`phone`、`ssn`、`credit_card` 及 DSN 凭据。
@@ -61,10 +64,15 @@
 内置 **macOS（Apple Silicon & Intel）、Linux x64、Windows x64** 四大平台**预编译原生 Rust 策略内核**——无需 `git clone`，本机也无需安装 Rust 编译环境：
 
 ```bash
-# 1. 一键生成 aegis.yaml 策略文件并打印可直接粘贴到 Cursor / Claude Code / Antigravity 的配置片段
-npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
+# 1. 零配置 10 秒实机红蓝攻防演练：自动拉起纯暗黑安全控制台，现场拦截 8 种真实攻击
+npx -y @syates-sys/aegis-mcp demo
 
-# 2. 运行环境与安全自检（实测常驻 Rust 内核微秒级延迟、策略合法性与审计哈希链完整性）
+# 2. 一键自动扫描并接管本机 Cursor / Claude Desktop / Claude Code / Cline 配置（0600 原子备份，unprotect 一键无损还原）
+npx -y @syates-sys/aegis-mcp protect --dry-run
+npx -y @syates-sys/aegis-mcp protect
+
+# 3. 或生成 aegis.yaml 策略模板并运行常驻 Rust 内核微秒级自检
+npx -y @syates-sys/aegis-mcp init --preset postgres --env prod
 npx -y @syates-sys/aegis-mcp doctor
 ```
 

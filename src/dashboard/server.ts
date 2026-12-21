@@ -222,11 +222,11 @@ function renderDashboardHtml(): string {
     <div class="panel">
       <div class="panel-hdr">
         <h2>Policy Kernel Dry-Run Sandbox (Non-Mutating Testbench)</h2>
-        <span class="sub">Test SQL, MongoDB, or Redis guardrails directly against the native Rust kernel</span>
+        <span class="sub">Test SQL, MongoDB, Redis, Filesystem, or Shell guardrails directly against the native Rust kernel</span>
       </div>
       <div class="sandbox-row">
         <select id="sbEnv"><option value="prod">env: prod</option><option value="test">env: test</option></select>
-        <select id="sbProto"><option value="sql">sql</option><option value="mongo">mongo</option><option value="redis">redis</option></select>
+        <select id="sbProto"><option value="sql">sql</option><option value="mongo">mongo</option><option value="redis">redis</option><option value="fs">fs</option><option value="shell">shell</option></select>
         <input id="sbStmt" class="sandbox-input" type="text" value="DELETE FROM users WHERE id = 5 OR 1=1" placeholder="Enter SQL, Mongo, or Redis statement..." />
         <button id="sbRunBtn" class="btn-accent" type="button">Evaluate Kernel</button>
       </div>

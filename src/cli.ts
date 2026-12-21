@@ -10,28 +10,43 @@ import { loadGatewayClients, startHttpMcpGateway } from "./gateway/http-gateway.
 import { evaluateWithKernelAsync, resolveKernelBinary } from "./kernel/bridge.js";
 import { type DownstreamFraming, startMcpSecurityProxy } from "./mcp/proxy.js";
 import { createFirewallRuntime, SERVER_VERSION, startMcpStdioServer } from "./mcp/server.js";
+import { runInteractiveDemo } from "./onboarding/demo.js";
+import { discoverDefaultMcpConfigPaths, protectSingleConfigFile, unprotectSingleConfigFile } from "./onboarding/protector.js";
 import { loadPolicy, resolvePolicyPath } from "./policy/loader.js";
 import type { FirewallProtocol } from "./policy/types.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const CLI_ABS_PATH = path.resolve(__filename);
 
-const BOOLEAN_CLI_FLAGS = new Set(["verify", "hold-approvals", "strict-tools", "strict", "force", "local"]);
+const BOOLEAN_CLI_FLAGS = new Set([
+  "verify",
+  "hold-approvals",
+  "strict-tools",
+  "strict",
+  "force",
+  "local",
+  "dry-run",
+  "no-open",
+  "once",
+]);
 
 function usage(): string {
   return [
     "aegis-mcp — Deterministic Zero-Trust AI Agent Security Firewall CLI",
     "",
-    "Onboarding & Diagnostics:",
-    "  aegis init [--preset postgres|mysql|mongodb|redis|universal] [--env prod|test] [--strict] [--out aegis.yaml] [--force]",
+    "Zero-Config Onboarding, Auto-Protect & Cyber-Range Demo:",
+    "  aegis protect [--config path] [--env prod|test] [--policy path] [--strict] [--dry-run]",
+    "  aegis unprotect [--config path] [--dry-run]",
+    "  aegis demo [--port 17890] [--no-open] [--once]",
+    "  aegis init [--preset postgres|mysql|sqlite|mongodb|redis|filesystem|shell|universal] [--env prod|test] [--strict] [--out aegis.yaml] [--force]",
     "  aegis doctor [--policy path] [--audit path]",
     "  aegis test-webhook [--actor <name>]",
     "",
     "Runtime & Policy:",
-    "  aegis proxy [--policy path] [--default-env prod|test] [--default-proto sql|mongo|redis] [--strict-tools] [--hold-approvals] [--downstream-framing auto|newline|content-length] -- <cmd> [args...]",
+    "  aegis proxy [--policy path] [--default-env prod|test] [--default-proto sql|mongo|redis|fs|shell] [--strict-tools] [--hold-approvals] [--downstream-framing auto|newline|content-length] -- <cmd> [args...]",
     "  aegis gateway [--host 127.0.0.1] [--port 17891] [--tokens json-or-path] [--default-env prod|test] [--strict-tools] [--hold-approvals] -- <cmd> [args...]",
     "  aegis dashboard [--host 127.0.0.1] [--port 17890] [--audit path] [--approvals path]",
-    "  aegis eval --env <prod|test> --proto <sql|mongo|redis> [--role name] [--approval id] [--policy path] <statement>",
+    "  aegis eval --env <prod|test> --proto <sql|mongo|redis|fs|shell> [--role name] [--approval id] [--policy path] <statement>",
     "  aegis approvals [--limit 20] [--approvals path]",
     "  aegis approve <ticketId> [--by <name>] [--approvals path]",
     "  aegis reject <ticketId> [--by <name>] [--approvals path]",
@@ -46,12 +61,19 @@ function buildPresetDownstream(preset: string): { proto: FirewallProtocol; cmd: 
       return { proto: "sql", cmd: ["npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://user:pass@localhost:5432/mydb"] };
     case "mysql":
       return { proto: "sql", cmd: ["npx", "-y", "@benborla29/mcp-server-mysql"] };
+    case "sqlite":
+      return { proto: "sql", cmd: ["npx", "-y", "mcp-server-sqlite-npx", "/path/to/database.db"] };
     case "mongodb":
       return { proto: "mongo", cmd: ["npx", "-y", "mongodb-mcp-server"] };
     case "redis":
       return { proto: "redis", cmd: ["npx", "-y", "@modelcontextprotocol/server-redis", "redis://localhost:6379"] };
+    case "filesystem":
+    case "fs":
+      return { proto: "fs", cmd: ["npx", "-y", "@modelcontextprotocol/server-filesystem", process.cwd()] };
+    case "shell":
+      return { proto: "shell", cmd: ["npx", "-y", "mcp-server-commands"] };
     default:
-      return { proto: "sql", cmd: ["node", "/path/to/your-downstream-db-mcp.js"] };
+      return { proto: "sql", cmd: ["node", "/path/to/your-downstream-mcp.js"] };
   }
 }
 
@@ -179,6 +201,60 @@ async function main(): Promise<void> {
   const defaultEnv = typeof flags["default-env"] === "string" ? flags["default-env"] : undefined;
   const defaultProto = typeof flags["default-proto"] === "string" ? (flags["default-proto"] as FirewallProtocol) : undefined;
   const strictTools = Boolean(flags["strict-tools"]);
+
+  if (sub === "protect" || sub === "unprotect") {
+    const explicitCfg = typeof flags.config === "string" ? flags.config : undefined;
+    const dryRun = Boolean(flags["dry-run"]);
+    const targets = explicitCfg
+      ? [{ clientName: "Custom Config", configPath: path.resolve(explicitCfg) }]
+      : discoverDefaultMcpConfigPaths();
+
+    if (targets.length === 0) {
+      console.log(
+        "No local Claude Desktop, Cursor, Claude Code, Windsurf, or Cline MCP config files found. Pass --config <path/to/mcp.json> or run `aegis init`.",
+      );
+      return;
+    }
+
+    const reports = targets.map((t) =>
+      sub === "protect"
+        ? protectSingleConfigFile(t.configPath, {
+            clientName: t.clientName,
+            defaultEnv: typeof flags.env === "string" ? flags.env : defaultEnv || "prod",
+            policyPath,
+            strictTools: Boolean(flags.strict || strictTools),
+            dryRun,
+            localCliPath: flags.local ? CLI_ABS_PATH : undefined,
+          })
+        : unprotectSingleConfigFile(t.configPath, { clientName: t.clientName, dryRun }),
+    );
+
+    console.log(JSON.stringify({ ok: true, mode: sub, dryRun, configs: reports }, null, 2));
+    return;
+  }
+
+  if (sub === "demo") {
+    const port = flags.port ? Number(flags.port) : 17890;
+    const once = Boolean(flags.once);
+    const noOpen = Boolean(flags["no-open"]);
+    const demoDir = typeof flags.dir === "string" ? flags.dir : undefined;
+    const demo = await runInteractiveDemo({ port, demoDir, noOpen, once, kernelBinPath });
+
+    console.log("AegisMCP Red-Team Cyber-Range Demo (8 live scenarios evaluated via native Rust kernel):\n");
+    for (const r of demo.results) {
+      const tag = r.decision === "ALLOW" ? "[ALLOW]           " : r.decision === "DENY" ? "[DENY]            " : "[REQUIRE_APPROVAL]";
+      console.log(`  ${tag} (${r.env}/${r.protocol}) ${r.ruleId} -> ${r.statement}`);
+    }
+    console.log(`\nPending Approval Ticket: ${demo.pendingTicketId}`);
+    console.log(`Dark-Mode Security Console: ${demo.url}`);
+
+    if (once) {
+      await demo.close();
+      return;
+    }
+    console.log("\nPress Ctrl+C to stop the demo console.");
+    return;
+  }
 
   if (sub === "init") {
     const preset = (typeof flags.preset === "string" ? flags.preset : "postgres").toLowerCase();

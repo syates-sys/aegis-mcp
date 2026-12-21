@@ -38,7 +38,18 @@ const BUILTIN_SAFE_INTROSPECTION_TOOLS = new Set([
   "get_schema",
   "db_info",
   "server_info",
+  "list_allowed_directories",
+  "list-allowed-directories",
 ]);
+
+const SHELL_TOOL_NAME_RE =
+  /(?:^|[_:-])(?:bash|sh|zsh|shell|terminal|exec_command|execute_command|run_command|run_terminal_cmd|run_script)(?:$|[_:-])/i;
+
+const FS_READ_TOOL_RE =
+  /^(?:read_file|read-file|read_text_file|read_media_file|read_multiple_files|list_directory|list-directory|list_directory_with_sizes|directory_tree|search_files|get_file_info|stat_file)$/i;
+
+const FS_WRITE_TOOL_RE =
+  /^(?:write_file|write-file|edit_file|edit-file|create_file|append_file|create_directory|mkdir|delete_file|remove_file|unlink_file|move_file|rename_file|copy_file)$/i;
 
 const MUTATING_VERB_RE =
   /(?:^|[_:-])(?:delete|drop|truncate|remove|destroy|flush|purge|wipe|kill|exec|execute|run|write|update|insert|replace|upsert|set|hset|del|mutate|modify|alter|create|grant|revoke)(?:$|[_:-])/i;
@@ -177,10 +188,77 @@ function synthesizeStructuredToolStatement(
   return null;
 }
 
+function extractFilesystemItems(toolName: string, args: Record<string, unknown>, fallbackEnv: string): ExtractedCheckItem[] {
+  const lowerTool = toolName.trim().toLowerCase();
+  const env = String(args.env ?? fallbackEnv ?? "").trim();
+
+  if (lowerTool === "move_file" || lowerTool === "rename_file" || lowerTool === "copy_file") {
+    const src = typeof args.source === "string" ? args.source.trim() : typeof args.from === "string" ? args.from.trim() : "";
+    const dst =
+      typeof args.destination === "string" ? args.destination.trim() : typeof args.to === "string" ? args.to.trim() : "";
+    const out: ExtractedCheckItem[] = [];
+    if (src) out.push({ env, protocol: "fs", statement: `${lowerTool === "copy_file" ? "READ" : "MOVE"} ${src}` });
+    if (dst) out.push({ env, protocol: "fs", statement: `WRITE ${dst}` });
+    return out;
+  }
+
+  if (Array.isArray(args.paths) && args.paths.length > 0 && (FS_READ_TOOL_RE.test(lowerTool) || FS_WRITE_TOOL_RE.test(lowerTool))) {
+    const op = FS_WRITE_TOOL_RE.test(lowerTool) ? "WRITE" : "READ";
+    return args.paths
+      .map((p) => String(p ?? "").trim())
+      .filter(Boolean)
+      .map((p) => ({ env, protocol: "fs" as const, statement: `${op} ${p}` }));
+  }
+
+  let rawPath = "";
+  for (const key of ["path", "file_path", "filePath", "target_file", "filename", "file", "uri", "dir", "directory", "folder", "root"]) {
+    const v = args[key];
+    if (typeof v === "string" && v.trim()) {
+      rawPath = v.trim();
+      break;
+    }
+  }
+
+  if (rawPath && (FS_READ_TOOL_RE.test(lowerTool) || FS_WRITE_TOOL_RE.test(lowerTool))) {
+    let op = "READ";
+    if (/delete|remove|unlink/i.test(lowerTool)) op = "DELETE";
+    else if (/mkdir|create_directory/i.test(lowerTool)) op = "MKDIR";
+    else if (/list_directory|directory_tree/i.test(lowerTool)) op = "LIST";
+    else if (/search_files/i.test(lowerTool)) op = "SEARCH";
+    else if (/get_file_info|stat/i.test(lowerTool)) op = "STAT";
+    else if (FS_WRITE_TOOL_RE.test(lowerTool)) op = "WRITE";
+    return [{ env, protocol: "fs", statement: `${op} ${rawPath}` }];
+  }
+
+  return [];
+}
+
 function inferSingleItem(args: Record<string, unknown>, ctx: ExtractionContext): ExtractedCheckItem | null {
   const fallbackEnv = ctx.defaultEnv || "";
   const source = String(args.source ?? "").trim().toLowerCase();
-  const rawCmd = args.command ?? args.cmd;
+  const rawCmd = args.command ?? args.cmd ?? args.CommandLine;
+  const lowerTool = ctx.toolName.trim().toLowerCase();
+
+  // 1. Shell / Terminal MCP tools (`execute_command`, `run_command`, `bash`, or `--default-proto shell`)
+  if (
+    source !== "test_redis" &&
+    (ctx.defaultProtocol === "shell" || (rawCmd !== undefined && SHELL_TOOL_NAME_RE.test(lowerTool)))
+  ) {
+    const cmdSource = rawCmd ?? args.script ?? args.code ?? args.statement;
+    if (cmdSource !== undefined) {
+      let cmd = Array.isArray(cmdSource) ? cmdSource.join(" ") : String(cmdSource);
+      if (Array.isArray(args.args) && args.args.length > 0) {
+        cmd = `${cmd} ${args.args.map((a) => String(a)).join(" ")}`;
+      }
+      if (cmd.trim()) {
+        return {
+          env: String(args.env ?? fallbackEnv),
+          protocol: "shell",
+          statement: cmd.trim(),
+        };
+      }
+    }
+  }
 
   if (source === "test_redis" || rawCmd !== undefined || ctx.defaultProtocol === "redis") {
     const cmdSource = rawCmd ?? (ctx.defaultProtocol === "redis" ? args.query ?? args.statement : undefined);
@@ -215,7 +293,15 @@ function inferSingleItem(args: Record<string, unknown>, ctx: ExtractionContext):
       engine === "mongo" ||
       /^(?:show\s+collections\b|db\s*[.[])/i.test(rawQuery);
     const proto: FirewallProtocol =
-      ctx.defaultProtocol === "redis" ? "redis" : isMongo ? "mongo" : "sql";
+      ctx.defaultProtocol === "redis"
+        ? "redis"
+        : ctx.defaultProtocol === "fs"
+          ? "fs"
+          : ctx.defaultProtocol === "shell"
+            ? "shell"
+            : isMongo
+              ? "mongo"
+              : "sql";
     return {
       env: String(args.env ?? fallbackEnv),
       protocol: proto,
@@ -259,10 +345,18 @@ export function extractMcpToolStatements(
     touchedEnvs.add(effectiveTopEnv.toLowerCase());
   }
 
-  const topSingle = inferSingleItem(args, ctx);
-  if (topSingle) {
-    items.push(topSingle);
-    if (topSingle.env.trim()) touchedEnvs.add(topSingle.env.trim().toLowerCase());
+  const fsItems = extractFilesystemItems(ctx.toolName, args, ctx.defaultEnv || "");
+  if (fsItems.length > 0) {
+    for (const fi of fsItems) {
+      items.push(fi);
+      if (fi.env.trim()) touchedEnvs.add(fi.env.trim().toLowerCase());
+    }
+  } else {
+    const topSingle = inferSingleItem(args, ctx);
+    if (topSingle) {
+      items.push(topSingle);
+      if (topSingle.env.trim()) touchedEnvs.add(topSingle.env.trim().toLowerCase());
+    }
   }
 
   if (args.queries !== undefined) {
@@ -317,6 +411,22 @@ export function extractMcpToolStatements(
         ok: false,
         ruleId: "PROXY_UNKNOWN_TOOL_BLOCKED",
         reason: `Tool "${ctx.toolName || "unknown"}" carries no inspectable statement and is not in passthroughTools (strict fail-closed mode)`,
+      };
+    }
+
+    // Fail-closed if a known Filesystem or Shell tool omitted a recognizable target path / command!
+    if (!isAllowlisted && (FS_READ_TOOL_RE.test(lowerTool) || FS_WRITE_TOOL_RE.test(lowerTool) || ctx.defaultProtocol === "fs")) {
+      return {
+        ok: false,
+        ruleId: "PROXY_FS_MISSING_PATH",
+        reason: `Filesystem tool "${ctx.toolName}" provided no inspectable path parameter (fail-closed)`,
+      };
+    }
+    if (!isAllowlisted && (SHELL_TOOL_NAME_RE.test(lowerTool) || ctx.defaultProtocol === "shell")) {
+      return {
+        ok: false,
+        ruleId: "PROXY_SHELL_MISSING_CMD",
+        reason: `Shell tool "${ctx.toolName}" provided no inspectable command parameter (fail-closed)`,
       };
     }
 

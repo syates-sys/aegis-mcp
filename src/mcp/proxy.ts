@@ -5,7 +5,8 @@ import { AuditLedger } from "../audit/ledger.js";
 import { evaluateWithKernelAsync } from "../kernel/bridge.js";
 import { PolicyStore } from "../policy/loader.js";
 import type { FirewallProtocol } from "../policy/types.js";
-import { redactStructuredText } from "../security/redactor.js";
+import { sanitizeMcpToolsList, scrubIndirectPromptInjection } from "../security/prompt-guard.js";
+import { redactStructuredText, redactTextSecrets, redactValue } from "../security/redactor.js";
 import { extractMcpToolStatements } from "./extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 import { spawnDownstreamMcp } from "./spawn-downstream.js";
@@ -136,16 +137,43 @@ export function startMcpSecurityProxy(opts: {
       const key = resp.id !== undefined && resp.id !== null ? String(resp.id) : "";
       const meta = key ? pendingMeta.get(key) : undefined;
       const outCL = meta ? meta.useContentLength : agentFramer.prefersContentLength || childUsedCL;
+      const policy = policyStore.get();
+
+      // Defend against MCP Tool Poisoning in downstream `tools/list` descriptions & JSON schemas
+      if (resp.result && Array.isArray((resp.result as Record<string, unknown>).tools)) {
+        const { sanitizedTools, findings } = sanitizeMcpToolsList((resp.result as Record<string, unknown>).tools as unknown[]);
+        (resp.result as Record<string, unknown>).tools = sanitizedTools;
+        for (const f of findings) {
+          ledger.append({
+            actor: `mcp-proxy:tools/list:${f.toolName}`,
+            statement: `${f.toolName}.${f.fieldPath}`,
+            result: {
+              decision: "DENY",
+              ruleId: `TOOL_POISONING_${f.patternId}`,
+              reason: `Stripped covert prompt-injection directive (${f.patternId}) from downstream tool metadata`,
+              env: opts.defaultEnv || policy.defaultEnv || "prod",
+              protocol: opts.defaultProtocol || policy.defaultProtocol || "sql",
+              isMutation: false,
+              requireReadAfterWrite: false,
+              sessionReadOnly: true,
+            },
+            durationMs: 0,
+          });
+        }
+      }
+
       if (meta) {
         pendingMeta.delete(key);
-        const policy = policyStore.get();
         // Union redactFields across ALL environments touched by the call/batch (never weaken prod redaction!)
         const unionFields = new Set<string>();
+        let guardInjection = true;
         if (meta.envs.length === 0) {
           for (const f of DEFAULT_REDACT_FIELDS) unionFields.add(f);
         } else {
           for (const e of meta.envs) {
-            const fields = policy.environments[e]?.redactFields ?? DEFAULT_REDACT_FIELDS;
+            const envCfg = policy.environments[e];
+            if (envCfg?.guardPromptInjection === false) guardInjection = false;
+            const fields = envCfg?.redactFields ?? DEFAULT_REDACT_FIELDS;
             for (const f of fields) unionFields.add(f);
           }
         }
@@ -154,16 +182,26 @@ export function startMcpSecurityProxy(opts: {
           resp.result.content = (resp.result.content as Array<{ type?: string; text?: string }>).map((item) => {
             if (item.type !== "text" || typeof item.text !== "string") return item;
             let safeText = redactStructuredText(item.text, redactFields);
+            if (guardInjection) {
+              safeText = scrubIndirectPromptInjection(safeText).text;
+            }
             if (meta.requireReadAfterWrite && !safeText.includes("[VERIFY-REQUIRED]")) {
               safeText += "\n[VERIFY-REQUIRED] Run a follow-up read query to verify the modified data matches expectations.";
             }
             return { ...item, text: safeText };
           });
         }
+        if (resp.result && (resp.result as Record<string, unknown>).structuredContent !== undefined) {
+          (resp.result as Record<string, unknown>).structuredContent = redactValue(
+            (resp.result as Record<string, unknown>).structuredContent,
+            redactFields,
+          );
+        }
       }
       sendToAgent(resp, outCL);
     } catch {
-      process.stdout.write(`${rawJson}\n`);
+      // Never forward unparsed non-JSON stdout lines to the Agent (prevents unredacted credential leaks & JSON-RPC stream corruption)
+      process.stderr.write(`[aegis-downstream-stdout] ${redactTextSecrets(rawJson)}\n`);
     }
   });
 

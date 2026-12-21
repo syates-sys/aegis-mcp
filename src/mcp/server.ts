@@ -9,19 +9,19 @@ import type { EvaluationDecision, FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-export const SERVER_VERSION = "0.5.2";
+export const SERVER_VERSION = "0.6.0";
 
 const TOOLS = [
   {
     name: "firewall_evaluate",
     description:
-      "Deterministic zero-trust policy evaluation for SQL, MongoDB, and Redis statements. Returns ALLOW, DENY, or REQUIRE_APPROVAL with rule ID, read-after-write requirement, and tamper-evident audit hash.",
+      "Deterministic zero-trust policy evaluation for SQL (MySQL/PostgreSQL/SQLite), MongoDB, Redis, Filesystem (fs), and Shell commands. Returns ALLOW, DENY, or REQUIRE_APPROVAL with rule ID, read-after-write requirement, and tamper-evident audit hash.",
     inputSchema: {
       type: "object",
       properties: {
         env: { type: "string", description: "Target environment (e.g. 'prod' | 'test'). Required (fail-closed)." },
-        protocol: { type: "string", enum: ["sql", "mongo", "redis"], description: "Target protocol." },
-        statement: { type: "string", description: "Raw SQL, MongoDB, or Redis statement to evaluate." },
+        protocol: { type: "string", enum: ["sql", "mongo", "redis", "fs", "shell"], description: "Target protocol." },
+        statement: { type: "string", description: "Raw SQL, MongoDB, Redis, Filesystem ('READ /path'), or Shell statement to evaluate." },
         db: { type: "string", description: "Optional database override." },
         actor: { type: "string", description: "Optional caller/agent identity for audit ledger." },
         role: { type: "string", description: "Optional RBAC role name." },

@@ -14,7 +14,8 @@ import { type DownstreamFraming } from "../mcp/proxy.js";
 import { spawnDownstreamMcp } from "../mcp/spawn-downstream.js";
 import { PolicyStore } from "../policy/loader.js";
 import type { FirewallProtocol } from "../policy/types.js";
-import { redactStructuredText } from "../security/redactor.js";
+import { sanitizeMcpToolsList, scrubIndirectPromptInjection } from "../security/prompt-guard.js";
+import { redactStructuredText, redactValue } from "../security/redactor.js";
 
 const MAX_HTTP_MCP_BYTES = 1024 * 1024; // 1 MiB cap
 const DEFAULT_REDACT_FIELDS = ["password", "passwd", "token", "secret", "api_key", "phone", "mobile", "ssn", "credit_card"];
@@ -153,24 +154,54 @@ export function startHttpMcpGateway(opts: {
 
     const policy = policyStore.get();
     const unionFields = new Set<string>();
+    let guardInjection = true;
     if (entry.envs.length === 0) {
       for (const f of DEFAULT_REDACT_FIELDS) unionFields.add(f);
     } else {
       for (const e of entry.envs) {
-        for (const f of policy.environments[e]?.redactFields ?? DEFAULT_REDACT_FIELDS) unionFields.add(f);
+        const envCfg = policy.environments[e];
+        if (envCfg?.guardPromptInjection === false) guardInjection = false;
+        for (const f of envCfg?.redactFields ?? DEFAULT_REDACT_FIELDS) unionFields.add(f);
       }
     }
     const redactFields = Array.from(unionFields);
     const resultObj = resp.result as Record<string, unknown> | undefined;
+    if (resultObj && Array.isArray(resultObj.tools)) {
+      const { sanitizedTools, findings } = sanitizeMcpToolsList(resultObj.tools as unknown[]);
+      resultObj.tools = sanitizedTools;
+      for (const f of findings) {
+        ledger.append({
+          actor: `mcp-gateway:tools/list:${f.toolName}`,
+          statement: `${f.toolName}.${f.fieldPath}`,
+          result: {
+            decision: "DENY",
+            ruleId: `TOOL_POISONING_${f.patternId}`,
+            reason: `Stripped covert prompt-injection directive (${f.patternId}) from downstream tool metadata`,
+            env: opts.defaultEnv || policy.defaultEnv || "prod",
+            protocol: opts.defaultProtocol || policy.defaultProtocol || "sql",
+            isMutation: false,
+            requireReadAfterWrite: false,
+            sessionReadOnly: true,
+          },
+          durationMs: 0,
+        });
+      }
+    }
     if (resultObj && Array.isArray(resultObj.content)) {
       resultObj.content = (resultObj.content as Array<{ type?: string; text?: string }>).map((item) => {
         if (item.type !== "text" || typeof item.text !== "string") return item;
         let safeText = redactStructuredText(item.text, redactFields);
+        if (guardInjection) {
+          safeText = scrubIndirectPromptInjection(safeText).text;
+        }
         if (entry.requireReadAfterWrite && !safeText.includes("[VERIFY-REQUIRED]")) {
           safeText += "\n[VERIFY-REQUIRED] Run a follow-up read query to verify the modified data matches expectations.";
         }
         return { ...item, text: safeText };
       });
+    }
+    if (resultObj && resultObj.structuredContent !== undefined) {
+      resultObj.structuredContent = redactValue(resultObj.structuredContent, redactFields);
     }
     resp.id = entry.originalId;
     entry.resolve(resp);
