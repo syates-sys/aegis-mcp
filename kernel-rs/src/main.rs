@@ -613,8 +613,7 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
 
         if ch == '\'' || ch == '"' {
             let q = ch;
-            stripped.push_str(" '' ");
-            kw_safe.push_str(" '' ");
+            let mut inner = String::new();
             i += 1;
             let mut closed = false;
             while i < n {
@@ -622,11 +621,13 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
                     if i + 1 >= n {
                         break;
                     }
+                    inner.push(chars[i + 1]);
                     i += 2;
                     continue;
                 }
                 if chars[i] == q {
                     if i + 1 < n && chars[i + 1] == q {
+                        inner.push(q);
                         i += 2;
                         continue;
                     }
@@ -634,10 +635,26 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
                     closed = true;
                     break;
                 }
+                inner.push(chars[i]);
                 i += 1;
             }
             if !closed && !no_backslash_escape {
-                return Err(("SQL_UNTERMINATED_STR", "Unterminated string literal in SQL"));
+                return Err(("SQL_UNTERMINATED_STR", "Unterminated string or quoted identifier in SQL"));
+            }
+            let is_simple_ident = q == '"'
+                && !inner.is_empty()
+                && inner.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+                && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+            if is_simple_ident {
+                stripped.push(' ');
+                stripped.push_str(&inner);
+                stripped.push(' ');
+                kw_safe.push_str(" _dq_");
+                kw_safe.push_str(&inner);
+                kw_safe.push(' ');
+            } else {
+                stripped.push_str(" '' ");
+                kw_safe.push_str(" '' ");
             }
             continue;
         }
@@ -663,10 +680,13 @@ fn scan_sql(raw: &str, no_backslash_escape: bool) -> Result<(String, String, Str
             if !closed {
                 return Err(("SQL_UNTERMINATED_IDENT", "Unterminated backtick identifier in SQL"));
             }
+            let alnum: String = ident.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
             stripped.push(' ');
             stripped.push_str(&ident);
             stripped.push(' ');
-            kw_safe.push_str(" _id_ ");
+            kw_safe.push_str(" _id_");
+            kw_safe.push_str(&alnum);
+            kw_safe.push(' ');
             continue;
         }
 
@@ -1188,15 +1208,63 @@ fn evaluate_mongo(env: &str, mode: &str, stmt: &str) -> Decision {
     allow("MONGO_TEST_WRITE_ALLOW", format!("Guarded {} allowed on env=\"{}\"", method, env), true)
 }
 
+fn tokenize_redis(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_tok = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 1;
+                cur.push(chars[i]);
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            has_tok = true;
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if has_tok {
+                args.push(std::mem::take(&mut cur));
+                has_tok = false;
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        has_tok = true;
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if has_tok {
+        args.push(cur);
+    }
+    Some(args)
+}
+
 fn evaluate_redis(env: &str, mode: &str, stmt: &str) -> Decision {
     // Reject multiline / control characters to prevent RESP pipelining smuggling (`GET a\r\nFLUSHALL`)
     if stmt.chars().any(|c| c == '\r' || c == '\n' || c == '\0' || ((c as u32) < 0x20 && c != '\t')) {
         return deny("REDIS_CONTROL_CHAR", "Control characters or newlines are forbidden in Redis commands");
     }
-    let parts: Vec<&str> = stmt.split_whitespace().collect();
-    if parts.is_empty() {
-        return deny("REDIS_EMPTY", "Empty Redis command");
-    }
+    let parts = match tokenize_redis(stmt.trim()) {
+        Some(v) if !v.is_empty() => v,
+        _ => return deny("REDIS_EMPTY_OR_UNTERMINATED", "Empty Redis command or unterminated quote"),
+    };
     let cmd = parts[0].to_ascii_uppercase();
     let blocked = [
         "KEYS", "FLUSHDB", "FLUSHALL", "EVAL", "EVALSHA", "SCRIPT",
@@ -1240,10 +1308,11 @@ fn evaluate_redis(env: &str, mode: &str, stmt: &str) -> Decision {
         return deny("REDIS_PROD_READ_ONLY", format!("Environment \"{}\" is strict_read_only; Redis {} is forbidden", env, cmd));
     }
     let write_cmds = [
-        "SET", "SETEX", "PSETEX", "SETNX", "MSET", "INCR", "DECR", "INCRBY", "DECRBY",
-        "APPEND", "GETSET", "GETDEL", "DEL", "UNLINK", "EXPIRE", "PEXPIRE", "PERSIST",
-        "HSET", "HMSET", "HDEL", "HINCRBY", "HSETNX", "LPUSH", "RPUSH", "LPOP", "RPOP",
-        "SADD", "SREM", "SPOP", "ZADD", "ZREM", "ZINCRBY",
+        "SET", "SETEX", "PSETEX", "SETNX", "MSET", "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT",
+        "APPEND", "GETSET", "GETDEL", "DEL", "UNLINK", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
+        "HSET", "HMSET", "HDEL", "HINCRBY", "HINCRBYFLOAT", "HSETNX", "LPUSH", "RPUSH", "LPOP", "RPOP",
+        "LSET", "LREM", "LTRIM", "SADD", "SREM", "SPOP", "ZADD", "ZREM", "ZINCRBY",
+        "ZREMRANGEBYRANK", "ZREMRANGEBYSCORE",
     ];
     if !write_cmds.contains(&cmd.as_str()) {
         return deny("REDIS_UNKNOWN_CMD", format!("Redis command \"{}\" is not allowed", cmd));

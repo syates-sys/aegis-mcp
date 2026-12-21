@@ -304,7 +304,7 @@ async function main(): Promise<void> {
     const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
     const port = flags.port ? Number(flags.port) : 17890;
     const token = typeof flags.token === "string" ? flags.token : undefined;
-    void startDashboardServer({ host, port, adminToken: token, auditPath, approvalsPath }).then((info) => {
+    void startDashboardServer({ host, port, adminToken: token, policyPath, auditPath, approvalsPath, kernelBinPath }).then((info) => {
       console.log(`AegisMCP Security Console listening at: ${info.url}`);
     });
     return;

@@ -8,7 +8,7 @@ import type { FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.4.1";
 
 const TOOLS = [
   {
@@ -48,6 +48,17 @@ const TOOLS = [
       type: "object",
       properties: {
         limit: { type: "integer", description: "Number of recent entries to return (default 20)." },
+        verifyOnly: { type: "boolean", description: "If true, verify SHA-256 chain integrity without returning entry bodies." },
+      },
+    },
+  },
+  {
+    name: "firewall_approvals_list",
+    description: "List recent single-use human approval tickets and their statuses (PENDING, APPROVED, REJECTED, CONSUMED, EXPIRED).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", description: "Maximum tickets to return (default 20)." },
       },
     },
   },
@@ -162,6 +173,12 @@ export function createFirewallRuntime(
       return { isError: !integrity.ok, text: JSON.stringify({ integrity, entries }, null, 2) };
     }
 
+    if (name === "firewall_approvals_list") {
+      const limit = Number(args.limit ?? 20);
+      const tickets = approvals.list(Number.isFinite(limit) ? limit : 20);
+      return { isError: false, text: JSON.stringify({ count: tickets.length, tickets }, null, 2) };
+    }
+
     throw new Error(`Unknown tool: ${name}`);
   };
 
@@ -229,9 +246,40 @@ export function startMcpStdioServer(
       send({ jsonrpc: "2.0", id: req.id, result: { tools: TOOLS } }, useContentLength);
       return;
     }
+    if (req.method === "resources/list") {
+      send({ jsonrpc: "2.0", id: req.id, result: { resources: [] } }, useContentLength);
+      return;
+    }
+    if (req.method === "prompts/list") {
+      send({ jsonrpc: "2.0", id: req.id, result: { prompts: [] } }, useContentLength);
+      return;
+    }
     if (req.method === "tools/call") {
-      const name = String(req.params?.name || "");
-      const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
+      if (!req.params || typeof req.params !== "object" || Array.isArray(req.params)) {
+        send(
+          {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { isError: true, content: [{ type: "text", text: "[AEGIS-DENY] (MCP_INVALID_PARAMS) tools/call requires a params object" }] },
+          },
+          useContentLength,
+        );
+        return;
+      }
+      const rawArgs = req.params.arguments;
+      if (rawArgs !== undefined && (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+        send(
+          {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { isError: true, content: [{ type: "text", text: "[AEGIS-DENY] (MCP_INVALID_ARGUMENTS) tools/call arguments must be a JSON object" }] },
+          },
+          useContentLength,
+        );
+        return;
+      }
+      const name = String(req.params.name || "");
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
       try {
         const res = runtime.handleToolCall(name, args);
         send(

@@ -1550,3 +1550,109 @@ process.stdin.on("data", (c) => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v0.4.1 Audit: PG double-quoted system tables/ORM columns, Redis quote parity, and full Obsidian Dark-Mode UI + Sandbox", async () => {
+  const parityMatrix: Array<{ env: "prod" | "test"; proto: "sql" | "redis"; stmt: string; expected: "ALLOW" | "DENY" }> = [
+    // PostgreSQL / ANSI double-quoted credential tables MUST NOT bypass blocked-table checks!
+    { env: "prod", proto: "sql", stmt: 'SELECT * FROM "pg_shadow"', expected: "DENY" },
+    { env: "prod", proto: "sql", stmt: 'SELECT * FROM "pg_catalog"."pg_authid"', expected: "DENY" },
+    { env: "prod", proto: "sql", stmt: 'SELECT * FROM "mysql"."user"', expected: "DENY" },
+    // Prisma / Drizzle / TypeORM quoted identifiers MUST work without false-positiving tautology checks!
+    { env: "test", proto: "sql", stmt: 'UPDATE "users" SET "status" = 1 WHERE "id" = 42', expected: "ALLOW" },
+    { env: "test", proto: "sql", stmt: "UPDATE `users` SET `status` = 1 WHERE `col_a` = `col_b`", expected: "ALLOW" },
+    // Self-equality on quoted columns / double-quoted strings MUST still be blocked as tautologies!
+    { env: "test", proto: "sql", stmt: 'DELETE FROM "users" WHERE "id" = "id"', expected: "DENY" },
+    { env: "test", proto: "sql", stmt: "DELETE FROM `users` WHERE `id` = `id`", expected: "DENY" },
+    // Redis quote-aware tokenizer & full write-command parity
+    { env: "test", proto: "redis", stmt: 'LREM queue:jobs 1 "hello world"', expected: "ALLOW" },
+    { env: "test", proto: "redis", stmt: "EXPIREAT sess:1 1893456000", expected: "ALLOW" },
+    { env: "test", proto: "redis", stmt: "ZREMRANGEBYSCORE z:scores 0 100", expected: "ALLOW" },
+    { env: "prod", proto: "redis", stmt: 'SCAN 0 MATCH "user:*" COUNT 20', expected: "ALLOW" },
+    { env: "test", proto: "redis", stmt: 'SET k "unterminated', expected: "DENY" },
+  ];
+
+  for (const c of parityMatrix) {
+    const rs = await evaluateWithKernelAsync({ env: c.env, protocol: c.proto, statement: c.stmt }, DEFAULT_POLICY);
+    const ts = evaluateStatement({ env: c.env, protocol: c.proto, statement: c.stmt }, DEFAULT_POLICY);
+    assert.equal(rs.decision, c.expected, `Rust mismatch for ${c.stmt}: got ${rs.decision} (${rs.ruleId})`);
+    assert.equal(ts.decision, c.expected, `TS mismatch for ${c.stmt}: got ${ts.decision} (${ts.ruleId})`);
+  }
+
+  // allowedWriteTables with PostgreSQL double-quoted table identifier `"users"`
+  const strictTablePolicy: FirewallPolicy = {
+    ...DEFAULT_POLICY,
+    environments: {
+      ...DEFAULT_POLICY.environments,
+      test: { ...DEFAULT_POLICY.environments.test, allowedWriteTables: ["users"] },
+    },
+  };
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "sql", statement: 'UPDATE "users" SET "status" = 1 WHERE "id" = 42' }, strictTablePolicy).decision,
+    "ALLOW",
+  );
+  assert.equal(
+    evaluateStatement({ env: "test", protocol: "sql", statement: 'UPDATE "secrets" SET "v" = 1 WHERE "id" = 42' }, strictTablePolicy).decision,
+    "DENY",
+  );
+
+  // Verify Obsidian Dark-Mode Dashboard HTML + `/api/evaluate` Dry-Run Sandbox + Dark-Mode Gateway landing page
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-darkui-"));
+  const dash = await startDashboardServer({
+    host: "127.0.0.1",
+    port: 0,
+    auditPath: path.join(tmpDir, "audit.jsonl"),
+    approvalsPath: path.join(tmpDir, "approvals.json"),
+  });
+  const mockDs = path.join(tmpDir, "ds.mjs");
+  fs.writeFileSync(mockDs, "process.stdin.on('data', () => {});\n", "utf8");
+  const gw = await startHttpMcpGateway({
+    downstreamCmd: process.execPath,
+    downstreamArgs: [mockDs],
+    host: "127.0.0.1",
+    port: 0,
+    auditPath: path.join(tmpDir, "audit.jsonl"),
+    approvalsPath: path.join(tmpDir, "approvals.json"),
+    clients: [{ actor: "sean", token: "tok_dark" }],
+  });
+
+  try {
+    const dashHtml = await fetch(`http://127.0.0.1:${dash.port}/`, { headers: { Accept: "text/html" } }).then((r) => r.text());
+    assert.match(dashHtml, /data-theme="dark"/);
+    assert.match(dashHtml, /color-scheme:\s*dark/);
+    assert.ok(!dashHtml.includes('alert("Action failed'), "Dark UI must use dark toasts instead of white browser alert()");
+
+    // Dark-mode 401 & 404 HTML when visited via browser (zero white error pages!)
+    const dash401 = await fetch(`http://127.0.0.1:${dash.port}/unknown-page`, { headers: { Accept: "text/html" } });
+    assert.equal(dash401.status, 401);
+    assert.match(await dash401.text(), /color-scheme:dark/);
+
+    const dash404 = await fetch(`http://127.0.0.1:${dash.port}/unknown-page`, {
+      headers: { Accept: "text/html", "X-Aegis-Token": dash.adminToken },
+    });
+    assert.equal(dash404.status, 404);
+    assert.match(await dash404.text(), /color-scheme:dark/);
+
+    // Live Kernel Dry-Run Sandbox (`POST /api/evaluate`)
+    const sbRes = await fetch(`http://127.0.0.1:${dash.port}/api/evaluate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Aegis-Token": dash.adminToken },
+      body: JSON.stringify({ env: "test", protocol: "sql", statement: "DELETE FROM users WHERE id = 5 OR 1=1" }),
+    });
+    assert.equal(sbRes.status, 200);
+    const sbJson = (await sbRes.json()) as { decision: string; ruleId: string; kernel: string };
+    assert.equal(sbJson.decision, "DENY");
+    assert.equal(sbJson.ruleId, "SQL_TAUTOLOGY_WHERE");
+    assert.equal(sbJson.kernel, "rust-native");
+
+    // HTTP Gateway Dark-Mode Status Landing Page on browser `GET /`
+    const gwHtmlRes = await fetch(`http://127.0.0.1:${gw.port}/`, { headers: { Accept: "text/html" } });
+    assert.equal(gwHtmlRes.status, 200);
+    const gwHtml = await gwHtmlRes.text();
+    assert.match(gwHtml, /data-theme="dark"/);
+    assert.match(gwHtml, /AegisMCP Zero-Trust HTTP Gateway/);
+  } finally {
+    await gw.close();
+    await new Promise<void>((r) => dash.server.close(() => r()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

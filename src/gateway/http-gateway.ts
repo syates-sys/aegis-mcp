@@ -284,6 +284,23 @@ export function startHttpMcpGateway(opts: {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/" && typeof req.headers.accept === "string" && req.headers.accept.includes("text/html")) {
+      const alive = Boolean(child && child.exitCode === null && !child.killed);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      });
+      res.end(`<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"/><meta name="color-scheme" content="dark"/><title>AegisMCP Zero-Trust HTTP Gateway</title>
+<style>:root{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 0%,#10192c 0%,#070a10 60%);color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:24px}.card{background:#111827;border:1px solid #1e293b;border-radius:12px;padding:28px 32px;max-width:560px;width:100%}.hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}h1{margin:0;font-size:17px}.pill{padding:3px 10px;border-radius:999px;font-size:11px;font-weight:600;background:${alive ? "rgba(46,160,67,0.18)" : "rgba(248,81,73,0.18)"};color:${alive ? "#56d364" : "#ff7b72"};border:1px solid ${alive ? "rgba(46,160,67,0.35)" : "rgba(248,81,73,0.35)"}}p{color:#8b949e;font-size:13px;line-height:1.55;margin:0 0 14px}pre{background:#090d16;border:1px solid #1e293b;border-radius:8px;padding:12px;font-size:12px;color:#cbd5e1;overflow-x:auto;margin:0}</style>
+</head><body><div class="card"><div class="hdr"><h1>AegisMCP Zero-Trust HTTP Gateway</h1><span class="pill">${alive ? "DOWNSTREAM ONLINE" : "SUPERVISOR STANDBY"}</span></div>
+<p>Streamable HTTP MCP endpoint is active on <code>POST /mcp</code> (Bearer RBAC enforced). Supervisor respawns: <strong>${respawnCount}</strong> · Health probe: <code>GET /healthz</code>.</p>
+<pre>curl -X POST http://${bindHost}:${requestedPort}/mcp \\
+  -H "Authorization: Bearer &lt;token&gt;" \\
+  -H "Content-Type: application/json" \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</pre></div></body></html>`);
+      return;
+    }
+
     if (req.method !== "POST" || (pathname !== "/mcp" && pathname !== "/")) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Not found (use POST /mcp)" }));

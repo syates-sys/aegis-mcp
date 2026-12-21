@@ -168,7 +168,7 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
   const targets = new Set<string>();
   const addTbl = (raw: string | undefined) => {
     if (!raw) return;
-    const cleaned = raw.replace(/`/g, "").trim().toLowerCase();
+    const cleaned = raw.replace(/[`"]/g, "").trim().toLowerCase();
     if (cleaned && !/^(?:ignore|low_priority|delayed|high_priority|quick|into|from|only|set|values|select)$/i.test(cleaned)) {
       const base = cleaned.includes(".") ? cleaned.split(".").pop()! : cleaned;
       targets.add(base);
@@ -177,7 +177,7 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
 
   if (lead === "INSERT" || lead === "REPLACE") {
     const m = strippedSql.match(
-      /^(?:INSERT|REPLACE)\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*(?:INTO\s+)?((?:`?[a-zA-Z0-9_]+`?\s*\.\s*)?`?[a-zA-Z0-9_]+`?)/i,
+      /^(?:INSERT|REPLACE)\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*(?:INTO\s+)?((?:[`"]?[a-zA-Z0-9_]+[`"]?\s*\.\s*)?[`"]?[a-zA-Z0-9_]+[`"]?)/i,
     );
     if (m) addTbl(m[1].replace(/\s+/g, ""));
     return { tables: Array.from(targets), multiTableAmbiguous: false };
@@ -190,7 +190,7 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
     if (/,|\bJOIN\b/i.test(targetClause)) {
       return { tables: [], multiTableAmbiguous: true };
     }
-    const tm = targetClause.trim().match(/^((?:`?[a-zA-Z0-9_]+`?\s*\.\s*)?`?[a-zA-Z0-9_]+`?)/);
+    const tm = targetClause.trim().match(/^((?:[`"]?[a-zA-Z0-9_]+[`"]?\s*\.\s*)?[`"]?[a-zA-Z0-9_]+[`"]?)/);
     if (tm) addTbl(tm[1].replace(/\s+/g, ""));
     return { tables: Array.from(targets), multiTableAmbiguous: false };
   }
@@ -203,7 +203,7 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
       return { tables: [], multiTableAmbiguous: true };
     }
     const m = strippedSql.match(
-      /^DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+((?:`?[a-zA-Z0-9_]+`?\s*\.\s*)?`?[a-zA-Z0-9_]+`?)/i,
+      /^DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+((?:[`"]?[a-zA-Z0-9_]+[`"]?\s*\.\s*)?[`"]?[a-zA-Z0-9_]+[`"]?)/i,
     );
     if (!m) return { tables: [], multiTableAmbiguous: true };
     addTbl(m[1].replace(/\s+/g, ""));
@@ -358,18 +358,19 @@ function scanSql(
 
     if (ch === "'" || ch === '"') {
       const q = ch;
-      stripped += " '' ";
-      keywordSafe += " '' ";
+      let inner = "";
       i++;
       let closed = false;
       while (i < n) {
         if (!opts.noBackslashEscape && sql[i] === "\\") {
           if (i + 1 >= n) break;
+          inner += sql[i + 1];
           i += 2;
           continue;
         }
         if (sql[i] === q) {
           if (i + 1 < n && sql[i + 1] === q) {
+            inner += q;
             i += 2;
             continue;
           }
@@ -377,10 +378,18 @@ function scanSql(
           closed = true;
           break;
         }
+        inner += sql[i];
         i++;
       }
       if (!closed && !opts.allowUnterminated) {
         return { ok: false, ruleId: "SQL_UNTERMINATED_STR", reason: `Unterminated ${q} string literal in SQL` };
+      }
+      if (q === '"' && /^[A-Za-z_][A-Za-z0-9_$]*$/.test(inner)) {
+        stripped += ` "${inner}" `;
+        keywordSafe += ` _dq_${inner} `;
+      } else {
+        stripped += " '' ";
+        keywordSafe += " '' ";
       }
       continue;
     }
@@ -404,8 +413,9 @@ function scanSql(
         i++;
       }
       if (!closed) return { ok: false, ruleId: "SQL_UNTERMINATED_IDENT", reason: "Unterminated backtick identifier in SQL" };
+      const alnum = ident.replace(/[^A-Za-z0-9_]/g, "");
       stripped += ` \`${ident}\` `;
-      keywordSafe += " _id_ ";
+      keywordSafe += ` _id_${alnum} `;
       continue;
     }
 
@@ -505,7 +515,7 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
 
   const { stripped, keywordSafe, topLevel, cleaned } = scanned;
   const lead = (keywordSafe.replace(/^\(+\s*/, "").match(/^([a-zA-Z]+)/)?.[1] || "").toUpperCase();
-  const unbackticked = stripped.replace(/`/g, "");
+  const unbackticked = stripped.replace(/[`"]/g, "");
   const isReadOnlyEnv = envCfg.mode === "strict_read_only";
 
   // Check always-protected credential tables + policy blockedTables (escape regex metacharacters)
