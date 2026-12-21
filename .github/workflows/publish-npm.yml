@@ -5,8 +5,12 @@ on:
     types: [published]
   workflow_dispatch:
 
+concurrency:
+  group: publish-npm
+  cancel-in-progress: true
+
 jobs:
-  build-kernels:
+  build-linux-win:
     strategy:
       fail-fast: false
       matrix:
@@ -15,14 +19,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
             out_name: aegis-kernel-linux-x64
             bin_name: aegis-kernel
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            out_name: aegis-kernel-darwin-arm64
-            bin_name: aegis-kernel
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            out_name: aegis-kernel-darwin-x64
-            bin_name: aegis-kernel
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             out_name: aegis-kernel-win32-x64.exe
@@ -30,45 +26,58 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
       - name: Build native Rust policy kernel (${{ matrix.out_name }})
         shell: bash
         run: |
           cargo build --release --manifest-path kernel-rs/Cargo.toml --target ${{ matrix.target }}
           mkdir -p prebuilds
           cp "kernel-rs/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "prebuilds/${{ matrix.out_name }}"
-
       - uses: actions/upload-artifact@v4
         with:
           name: kernel-${{ matrix.out_name }}
           path: prebuilds/${{ matrix.out_name }}
 
+  build-macos-universal:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cross-compile both Apple Silicon (arm64) & Intel (x64) kernels
+        run: |
+          cargo build --release --manifest-path kernel-rs/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path kernel-rs/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p prebuilds
+          cp kernel-rs/target/aarch64-apple-darwin/release/aegis-kernel prebuilds/aegis-kernel-darwin-arm64
+          cp kernel-rs/target/x86_64-apple-darwin/release/aegis-kernel prebuilds/aegis-kernel-darwin-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-darwin-both
+          path: prebuilds/aegis-kernel-darwin-*
+
   publish-npm:
-    needs: build-kernels
+    needs: [build-linux-win, build-macos-universal]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
           cache: "npm"
-
       - name: Download all 4 prebuilt OS/Arch Rust kernels
         uses: actions/download-artifact@v4
         with:
           pattern: kernel-*
           path: prebuilds
           merge-multiple: true
-
       - name: Set executable permissions & verify full security test suite
         run: |
           chmod +x prebuilds/aegis-kernel-*
@@ -76,7 +85,6 @@ jobs:
           npm ci
           npm run verify
           npm pack --dry-run
-
       - name: Publish universal zero-install package to npm with provenance
         run: npm publish --provenance --access public
         env:
