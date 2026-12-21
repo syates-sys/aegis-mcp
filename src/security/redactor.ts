@@ -37,6 +37,7 @@ export function redactValue(data: unknown, redactFields: string[] = []): unknown
     if (typeof node === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
         out[k] = matchesRedactField(k, fieldSet) ? maskScalar(v) : walk(v);
       }
       return out;

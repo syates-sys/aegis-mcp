@@ -9,7 +9,7 @@ import type { EvaluationDecision, FirewallProtocol } from "../policy/types.js";
 import { redactValue } from "../security/redactor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
 
-export const SERVER_VERSION = "0.6.1";
+export const SERVER_VERSION = "0.6.2";
 
 const TOOLS = [
   {
@@ -19,7 +19,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        env: { type: "string", description: "Target environment (e.g. 'prod' | 'test'). Required (fail-closed)." },
+        env: { type: "string", description: "Target environment (e.g. 'prod' | 'test' | 'dev'). Required (fail-closed)." },
         protocol: { type: "string", enum: ["sql", "mongo", "redis", "fs", "shell"], description: "Target protocol." },
         statement: { type: "string", description: "Raw SQL, MongoDB, Redis, Filesystem ('READ /path'), or Shell statement to evaluate." },
         db: { type: "string", description: "Optional database override." },

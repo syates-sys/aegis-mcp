@@ -57,9 +57,16 @@ export class ApprovalManager {
   }
 
   private saveAll(tickets: ApprovalTicket[]): void {
-    fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
+    fs.mkdirSync(path.dirname(this.storePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.storePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(tickets, null, 2), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(tickets, null, 2), { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmp, 0o600);
+      } catch {
+        // ignore
+      }
+    }
     fs.renameSync(tmp, this.storePath);
   }
 

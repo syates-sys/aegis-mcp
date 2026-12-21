@@ -64,14 +64,43 @@ environments:
       - "deleteMany"
     maxMutationsPerMinute: 60
 
+  dev:
+    mode: guarded_crud
+    sessionReadOnly: false
+    maxScanRows: 50000000
+    redactFields:
+      - password
+      - passwd
+      - secret
+      - api_key
+      - token
+    requireWhereOnSqlMutation: true
+    blockTautologyWhere: true
+    blockDdl: false
+    requireReadAfterWrite: false
+    requireNonEmptyFilterOnMongoMany: true
+    blockMongoDrop: true
+    blockedRedisCommands:
+      - FLUSHALL
+      - EVAL
+      - EVALSHA
+      - SCRIPT
+      - CONFIG
+      - SHUTDOWN
+      - SLAVEOF
+      - REPLICAOF
+      - MODULE
+      - DEBUG
+    requireApprovalPatterns: []
+
 roles:
   sre_admin:
-    allowedEnvs: ["prod", "test"]
+    allowedEnvs: ["prod", "test", "dev"]
     allowMutations: true
   qa_engineer:
-    allowedEnvs: ["test"]
+    allowedEnvs: ["test", "dev"]
     allowMutations: true
   readonly_observer:
-    allowedEnvs: ["prod", "test"]
+    allowedEnvs: ["prod", "test", "dev"]
     allowMutations: false
 

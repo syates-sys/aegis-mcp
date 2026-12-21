@@ -22,6 +22,20 @@
       "blockMongoDrop": true,
       "blockedRedisCommands": ["KEYS", "FLUSHDB", "FLUSHALL", "EVAL", "EVALSHA", "SCRIPT", "CONFIG", "SHUTDOWN", "SLAVEOF", "REPLICAOF", "MODULE", "DEBUG"],
       "requireApprovalPatterns": ["DELETE\\s+FROM\\s+billing_orders", "deleteMany"]
+    },
+    "dev": {
+      "mode": "guarded_crud",
+      "sessionReadOnly": false,
+      "maxScanRows": 50000000,
+      "redactFields": ["password", "passwd", "secret", "api_key", "token"],
+      "requireWhereOnSqlMutation": true,
+      "blockTautologyWhere": true,
+      "blockDdl": false,
+      "requireReadAfterWrite": false,
+      "requireNonEmptyFilterOnMongoMany": true,
+      "blockMongoDrop": true,
+      "blockedRedisCommands": ["FLUSHALL", "EVAL", "EVALSHA", "SCRIPT", "CONFIG", "SHUTDOWN", "SLAVEOF", "REPLICAOF", "MODULE", "DEBUG"],
+      "requireApprovalPatterns": []
     }
   }
 }

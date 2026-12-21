@@ -1181,9 +1181,15 @@ fn evaluate_sql(env: &str, mode: &str, stmt: &str) -> Decision {
     }
 
     // Guarded CRUD write
-    for sys in ["MYSQL.", "INFORMATION_SCHEMA.", "PERFORMANCE_SCHEMA.", "SYS."] {
+    for sys in ["MYSQL.", "INFORMATION_SCHEMA.", "PERFORMANCE_SCHEMA.", "SYS.", "PG_CATALOG."] {
         if dot_norm.contains(sys) {
             return deny("SQL_SYS_DB_WRITE", "Mutating system schema is forbidden");
+        }
+    }
+    if lead == "INSERT" || lead == "REPLACE" {
+        let upper_kw = kw_safe.to_ascii_uppercase();
+        if upper_kw.contains("DELETE FROM") || (contains_word_ci(&kw_safe, "UPDATE") && contains_word_ci(&kw_safe, "SET")) {
+            return deny("SQL_NESTED_DML_SMUGGLE", "Nested writable-CTE DELETE/UPDATE inside INSERT/REPLACE is forbidden");
         }
     }
     if (lead == "UPDATE" || lead == "DELETE") && !contains_word_ci(&top_level, "WHERE") {

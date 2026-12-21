@@ -117,7 +117,7 @@ export class AuditLedger {
     result: EvaluationDecision;
     durationMs: number;
   }): AuditEntry {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     return withFileLock(this.filePath, () => {
       const last = this.readLastCursorLocked();
       const base: Omit<AuditEntry, "entryHash"> = {
@@ -136,7 +136,15 @@ export class AuditLedger {
         prevHash: last.entryHash,
       };
       const entry: AuditEntry = { ...base, entryHash: computeEntryHash(base) };
-      fs.appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, "utf8");
+      const existed = fs.existsSync(this.filePath);
+      fs.appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
+      if (!existed && process.platform !== "win32") {
+        try {
+          fs.chmodSync(this.filePath, 0o600);
+        } catch {
+          // ignore
+        }
+      }
       try {
         const st = fs.statSync(this.filePath);
         this.cachedHead = { size: st.size, mtimeMs: st.mtimeMs, seq: entry.seq, entryHash: entry.entryHash };

@@ -14,7 +14,11 @@ import { type DownstreamFraming } from "../mcp/proxy.js";
 import { spawnDownstreamMcp } from "../mcp/spawn-downstream.js";
 import { PolicyStore } from "../policy/loader.js";
 import type { FirewallProtocol } from "../policy/types.js";
-import { sanitizeMcpToolsList, scrubIndirectPromptInjection } from "../security/prompt-guard.js";
+import {
+  sanitizeMcpToolsList,
+  scrubIndirectPromptInjection,
+  scrubIndirectPromptInjectionValue,
+} from "../security/prompt-guard.js";
 import { redactStructuredText, redactValue } from "../security/redactor.js";
 
 const MAX_HTTP_MCP_BYTES = 1024 * 1024; // 1 MiB cap
@@ -201,7 +205,11 @@ export function startHttpMcpGateway(opts: {
       });
     }
     if (resultObj && resultObj.structuredContent !== undefined) {
-      resultObj.structuredContent = redactValue(resultObj.structuredContent, redactFields);
+      let safeStruct = redactValue(resultObj.structuredContent, redactFields);
+      if (guardInjection) {
+        safeStruct = scrubIndirectPromptInjectionValue(safeStruct);
+      }
+      resultObj.structuredContent = safeStruct;
     }
     resp.id = entry.originalId;
     entry.resolve(resp);
@@ -450,19 +458,37 @@ export function startHttpMcpGateway(opts: {
         defaultProtocol: opts.defaultProtocol,
         strictTools: opts.strictTools,
       });
+      const actor = `${identity.actor}${identity.role ? `(${identity.role})` : ""}:${toolName}`;
       if (!extraction.ok) {
+        const audit = ledger.append({
+          actor,
+          statement: JSON.stringify(args).slice(0, 512),
+          result: {
+            decision: "DENY",
+            ruleId: extraction.ruleId,
+            reason: extraction.reason,
+            env: opts.defaultEnv || policy.defaultEnv || "prod",
+            protocol: opts.defaultProtocol || policy.defaultProtocol || "sql",
+            isMutation: false,
+            requireReadAfterWrite: false,
+            sessionReadOnly: true,
+          },
+          durationMs: 0,
+        });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             jsonrpc: "2.0",
             id: originalId,
-            result: { isError: true, content: [{ type: "text", text: `[AEGIS-DENY] (${extraction.ruleId}) ${extraction.reason}` }] },
+            result: {
+              isError: true,
+              content: [{ type: "text", text: `[AEGIS-DENY] (${extraction.ruleId}, auditSeq=${audit.seq}) ${extraction.reason}` }],
+            },
           }),
         );
         return;
       }
 
-      const actor = `${identity.actor}${identity.role ? `(${identity.role})` : ""}:${String(paramsObj.name ?? "tool")}`;
       const evaluatedEnvs = new Set<string>(extraction.touchedEnvs);
       let anyRequireRaw = false;
 
@@ -472,12 +498,31 @@ export function startHttpMcpGateway(opts: {
         const allowed = (roleCfg?.allowedEnvs ?? []).map((e) => e.trim().toLowerCase());
         for (const e of extraction.touchedEnvs) {
           if (!roleCfg || (!allowed.includes(e) && !allowed.includes("*"))) {
+            const rbacReason = `Role "${identity.role}" cannot access env="${e}"`;
+            const audit = ledger.append({
+              actor,
+              statement: JSON.stringify(args).slice(0, 512),
+              result: {
+                decision: "DENY",
+                ruleId: "RBAC_ENV_FORBIDDEN",
+                reason: rbacReason,
+                env: e,
+                protocol: opts.defaultProtocol || policy.defaultProtocol || "sql",
+                isMutation: false,
+                requireReadAfterWrite: false,
+                sessionReadOnly: true,
+              },
+              durationMs: 0,
+            });
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(
               JSON.stringify({
                 jsonrpc: "2.0",
                 id: originalId,
-                result: { isError: true, content: [{ type: "text", text: `[AEGIS-DENY] (RBAC_ENV_FORBIDDEN) Role "${identity.role}" cannot access env="${e}"` }] },
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: `[AEGIS-DENY] (RBAC_ENV_FORBIDDEN, auditSeq=${audit.seq}) ${rbacReason}` }],
+                },
               }),
             );
             return;

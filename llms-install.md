@@ -4,6 +4,8 @@ AegisMCP ships prebuilt zero-dependency native Rust policy kernels for **macOS (
 
 ## Quick Auto-Protect (OpenAI Codex `~/.codex/config.toml`, Cursor, Claude, Cline)
 
+Automatically inspects connection hosts to assign `dev` (zero-friction local development with schema migrations allowed on `localhost` / SQLite / local workspace) vs `prod` (`strict_read_only` on remote RDS / Supabase / cloud or unverified targets):
+
 ```bash
 npx -y @syates-sys/aegis-mcp protect
 ```

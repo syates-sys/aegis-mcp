@@ -6,8 +6,31 @@ import { defaultMutationLimiter, type MutationRateLimiter } from "./rate-limiter
 
 const SQL_READ_LEADS = new Set(["SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH"]);
 const SQL_MUTATION_LEADS = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE"]);
+const SQL_DEV_DDL_LEADS = new Set(["CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME"]);
 const SQL_FORBIDDEN_ADMIN_RE =
   /\b(?:DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|RENAME|HANDLER|LOAD|SHUTDOWN|COPY|DO|ATTACH|DETACH)\b/i;
+const SQL_ALWAYS_FORBIDDEN_ADMIN_RE =
+  /\b(?:GRANT|REVOKE|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|HANDLER|LOAD|SHUTDOWN|COPY|DO|ATTACH|DETACH)\b/i;
+
+function isSafeDevSchemaMigrationDdl(unbacktickedSql: string, lead: string): boolean {
+  const s = unbacktickedSql.trim();
+  if (lead === "CREATE") {
+    return /^CREATE\s+(?:(?:OR\s+REPLACE|TEMP|TEMPORARY|UNLOGGED|UNIQUE)\s+)*(?:TABLE|INDEX|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|TYPE|DOMAIN)\b/i.test(s);
+  }
+  if (lead === "ALTER") {
+    return /^ALTER\s+(?:TABLE|INDEX|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|TYPE|DOMAIN)\b/i.test(s);
+  }
+  if (lead === "DROP") {
+    return /^DROP\s+(?:TABLE|INDEX|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|TYPE|DOMAIN)\b/i.test(s);
+  }
+  if (lead === "TRUNCATE") {
+    return /^TRUNCATE\s+(?:TABLE\s+)?[a-zA-Z0-9_.]/i.test(s);
+  }
+  if (lead === "RENAME") {
+    return /^RENAME\s+TABLE\b/i.test(s);
+  }
+  return false;
+}
 const SQL_FORBIDDEN_DML_RE =
   /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|SET|CALL|EXECUTE|PREPARE|DEALLOCATE|FLUSH|RESET|PURGE|KILL|LOCK|UNLOCK|RENAME|HANDLER|LOAD|SHUTDOWN|COPY|DO|ATTACH|DETACH)\b/i;
 const SQL_BAD_PATTERNS: Array<[RegExp, string, string]> = [
@@ -207,6 +230,19 @@ function extractSqlMutationTargets(strippedSql: string, lead: string): { tables:
     }
     const m = strippedSql.match(
       /^DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+((?:[`"]?[a-zA-Z0-9_]+[`"]?\s*\.\s*)?[`"]?[a-zA-Z0-9_]+[`"]?)/i,
+    );
+    if (!m) return { tables: [], multiTableAmbiguous: true };
+    addTbl(m[1].replace(/\s+/g, ""));
+    return { tables: Array.from(targets), multiTableAmbiguous: false };
+  }
+
+  if (lead === "CREATE" || lead === "ALTER" || lead === "DROP" || lead === "TRUNCATE") {
+    const head = strippedSql.split("(")[0] ?? strippedSql;
+    if (lead === "DROP" && head.includes(",")) {
+      return { tables: [], multiTableAmbiguous: true };
+    }
+    const m = strippedSql.match(
+      /^(?:CREATE\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)*TABLE|ALTER\s+TABLE|DROP\s+TABLE|TRUNCATE(?:\s+TABLE)?)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?((?:[`"]?[a-zA-Z0-9_]+[`"]?\s*\.\s*)?[`"]?[a-zA-Z0-9_]+[`"]?)/i,
     );
     if (!m) return { tables: [], multiTableAmbiguous: true };
     addTbl(m[1].replace(/\s+/g, ""));
@@ -761,6 +797,7 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
 
   const isReadLead = SQL_READ_LEADS.has(lead);
   const isMutationLead = SQL_MUTATION_LEADS.has(lead);
+  const isDevDdlLead = !isReadOnlyEnv && envCfg.blockDdl === false && SQL_DEV_DDL_LEADS.has(lead);
 
   if (isReadOnlyEnv && !isReadLead) {
     return deny(
@@ -770,8 +807,16 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
       envCfg,
     );
   }
-  if (!isReadLead && !isMutationLead) {
+  if (!isReadLead && !isMutationLead && !isDevDdlLead) {
     return deny(req, "SQL_FORBIDDEN_LEAD", `SQL statement "${lead || "?"}" is forbidden (DDL/admin blocked)`, envCfg);
+  }
+  if (isDevDdlLead && !isSafeDevSchemaMigrationDdl(unbackticked, lead)) {
+    return deny(
+      req,
+      "SQL_DANGEROUS_DDL_BLOCKED",
+      `High-risk DDL/admin target in "${lead}" (e.g. DATABASE, SCHEMA, USER, ROLE, EXTENSION, FUNCTION, TRIGGER, or SYSTEM) is forbidden even when blockDdl=false`,
+      envCfg,
+    );
   }
 
   // Mask benign scalar functions REPLACE(...)/INSERT(...) and CHARACTER SET
@@ -819,9 +864,23 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
   if (envCfg.blockDdl !== false && SQL_FORBIDDEN_ADMIN_RE.test(keywordSafe)) {
     return deny(req, "SQL_DDL_BLOCKED", "DDL or admin SQL keyword is forbidden even in guarded_crud mode", envCfg);
   }
+  if (envCfg.blockDdl === false && SQL_ALWAYS_FORBIDDEN_ADMIN_RE.test(keywordSafe)) {
+    return deny(req, "SQL_ADMIN_BLOCKED", "Administrative, privilege, or file/process SQL keyword is forbidden", envCfg);
+  }
   if (
-    /\b(?:mysql|information_schema|performance_schema|sys)\s*\./i.test(unbackticked) ||
-    (req.db && /^(?:mysql|information_schema|performance_schema|sys)$/i.test(req.db.trim()))
+    (lead === "INSERT" || lead === "REPLACE" || isDevDdlLead) &&
+    (/\bDELETE\s+FROM\b/i.test(keywordSafe) || /\bUPDATE\s+[a-zA-Z0-9_.]+\s+SET\b/i.test(keywordSafe))
+  ) {
+    return deny(
+      req,
+      "SQL_NESTED_DML_SMUGGLE",
+      `Nested writable-CTE DELETE/UPDATE inside ${lead} statement is forbidden`,
+      envCfg,
+    );
+  }
+  if (
+    /\b(?:mysql|information_schema|performance_schema|sys|pg_catalog)\s*\./i.test(unbackticked) ||
+    (req.db && /^(?:mysql|information_schema|performance_schema|sys|pg_catalog)$/i.test(req.db.trim()))
   ) {
     return deny(req, "SQL_SYS_DB_WRITE", "Mutating system database/table is forbidden", envCfg);
   }
@@ -849,6 +908,12 @@ function evaluateSql(req: EvaluationRequest, envCfg: EnvironmentPolicy): Evaluat
     if (ansi.ok) {
       if (envCfg.blockDdl !== false && SQL_FORBIDDEN_ADMIN_RE.test(ansi.keywordSafe)) {
         return deny(req, "SQL_ANSI_SMUGGLE", "DDL or admin SQL keyword detected under ANSI quote check", envCfg);
+      }
+      if (
+        envCfg.blockDdl === false &&
+        (SQL_ALWAYS_FORBIDDEN_ADMIN_RE.test(ansi.keywordSafe) || /\bDROP\s+(?:DATABASE|SCHEMA)\b/i.test(ansi.stripped))
+      ) {
+        return deny(req, "SQL_ANSI_SMUGGLE", "Dangerous admin or DROP DATABASE/SCHEMA detected under ANSI quote check", envCfg);
       }
       if (
         envCfg.requireWhereOnSqlMutation !== false &&

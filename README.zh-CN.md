@@ -68,6 +68,8 @@
 npx -y @syates-sys/aegis-mcp demo
 
 # 2. 一键自动扫描并接管本机 OpenAI Codex (~/.codex/config.toml)、Cursor、Claude、Cline 配置（0600 原子备份，保留全部注释）
+#    智能识别连接目标：localhost / SQLite / 本地目录自动配为 `dev` 开发护航模式（不打断建表迁移，仅防删全表与越界偷密钥）；
+#    远程 RDS / Supabase / 云端或未知主机自动配为 `prod` 生产只读铁桶模式！
 npx -y @syates-sys/aegis-mcp protect --dry-run
 npx -y @syates-sys/aegis-mcp protect
 

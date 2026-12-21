@@ -5,7 +5,11 @@ import { AuditLedger } from "../audit/ledger.js";
 import { evaluateWithKernelAsync } from "../kernel/bridge.js";
 import { PolicyStore } from "../policy/loader.js";
 import type { FirewallProtocol } from "../policy/types.js";
-import { sanitizeMcpToolsList, scrubIndirectPromptInjection } from "../security/prompt-guard.js";
+import {
+  sanitizeMcpToolsList,
+  scrubIndirectPromptInjection,
+  scrubIndirectPromptInjectionValue,
+} from "../security/prompt-guard.js";
 import { redactStructuredText, redactTextSecrets, redactValue } from "../security/redactor.js";
 import { extractMcpToolStatements } from "./extractor.js";
 import { encodeJsonRpcFrame, JsonRpcStreamFramer } from "./framing.js";
@@ -192,10 +196,14 @@ export function startMcpSecurityProxy(opts: {
           });
         }
         if (resp.result && (resp.result as Record<string, unknown>).structuredContent !== undefined) {
-          (resp.result as Record<string, unknown>).structuredContent = redactValue(
+          let safeStruct = redactValue(
             (resp.result as Record<string, unknown>).structuredContent,
             redactFields,
           );
+          if (guardInjection) {
+            safeStruct = scrubIndirectPromptInjectionValue(safeStruct);
+          }
+          (resp.result as Record<string, unknown>).structuredContent = safeStruct;
         }
       }
       sendToAgent(resp, outCL);
@@ -305,13 +313,28 @@ export function startMcpSecurityProxy(opts: {
         strictTools: opts.strictTools,
       });
       if (!extraction.ok) {
+        const audit = ledger.append({
+          actor: `mcp-proxy:${toolName}`,
+          statement: JSON.stringify(args).slice(0, 512),
+          result: {
+            decision: "DENY",
+            ruleId: extraction.ruleId,
+            reason: extraction.reason,
+            env: opts.defaultEnv || policy.defaultEnv || "prod",
+            protocol: opts.defaultProtocol || policy.defaultProtocol || "sql",
+            isMutation: false,
+            requireReadAfterWrite: false,
+            sessionReadOnly: true,
+          },
+          durationMs: 0,
+        });
         sendToAgent(
           {
             jsonrpc: "2.0",
             id: msg.id ?? null,
             result: {
               isError: true,
-              content: [{ type: "text", text: `[AEGIS-DENY] (${extraction.ruleId}) ${extraction.reason}` }],
+              content: [{ type: "text", text: `[AEGIS-DENY] (${extraction.ruleId}, auditSeq=${audit.seq}) ${extraction.reason}` }],
             },
           },
           useContentLength,

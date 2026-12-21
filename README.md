@@ -68,6 +68,8 @@ Ships with **prebuilt native Rust policy kernels** for **macOS (Apple Silicon & 
 npx -y @syates-sys/aegis-mcp demo
 
 # 2. Auto-discover & wrap local OpenAI Codex (~/.codex/config.toml), Cursor, Claude, & Cline configs (0600 atomic backup)
+#    Automatically classifies localhost / SQLite / local workspace MCPs -> `dev` (zero friction, migrations allowed)
+#    and remote RDS / Supabase / cloud / unverified hosts -> `prod` (`strict_read_only`)!
 npx -y @syates-sys/aegis-mcp protect --dry-run
 npx -y @syates-sys/aegis-mcp protect
 

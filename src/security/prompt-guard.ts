@@ -155,3 +155,24 @@ export function scrubIndirectPromptInjection(rawText: string): { text: string; d
   }
   return { text, defangedCount };
 }
+
+/**
+ * Recursively scrub indirect prompt-injection directives and invisible Unicode Tag/Bidi smuggling
+ * across arbitrary JSON `structuredContent` objects/arrays returned by MCP tools.
+ */
+export function scrubIndirectPromptInjectionValue(data: unknown, depth = 0): unknown {
+  if (depth > 16 || data === null || data === undefined) return data;
+  if (typeof data === "string") return scrubIndirectPromptInjection(data).text;
+  if (Array.isArray(data)) {
+    return data.map((item) => scrubIndirectPromptInjectionValue(item, depth + 1));
+  }
+  if (typeof data === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(data as Record<string, unknown>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[k] = scrubIndirectPromptInjectionValue(v, depth + 1);
+    }
+    return out;
+  }
+  return data;
+}
