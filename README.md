@@ -4,6 +4,7 @@
 [![Kernel](https://img.shields.io/badge/policy_kernel-Rust_312KB-orange)](#3-swapping-in-a-formally-verified-kernel-verus--rattle)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-blue)](./package.json)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](./LICENSE)
+[![AegisMCP MCP server](https://glama.ai/mcp/servers/syates-sys/aegis-mcp/badges/score.svg)](https://glama.ai/mcp/servers/syates-sys/aegis-mcp)
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -113,6 +114,12 @@ Point `AEGIS_KERNEL_BIN=/path/to/verified-kernel` to swap in any formally verifi
 {"env":"prod","mode":"strict_read_only","protocol":"sql","statement":"SELECT 1"}
 {"decision":"ALLOW","ruleId":"SQL_READ_ALLOW","reason":"Read query permitted","isMutation":false,"kernel":"verus-verified"}
 ```
+
+---
+
+## Glama MCP Directory & Online Inspector
+
+Browse **AegisMCP**'s tool definitions, check its quality score on [Glama MCP Servers](https://glama.ai/mcp/servers/syates-sys/aegis-mcp), or test `firewall_evaluate`, `firewall_redact`, and `firewall_audit_tail` interactively online via [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ---
 

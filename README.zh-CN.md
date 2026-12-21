@@ -4,6 +4,7 @@
 [![Kernel](https://img.shields.io/badge/policy_kernel-Rust_312KB-orange)](#3-替换形式化验证内核verus--rattle)
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-blue)](./package.json)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](./LICENSE)
+[![AegisMCP MCP server](https://glama.ai/mcp/servers/syates-sys/aegis-mcp/badges/score.svg)](https://glama.ai/mcp/servers/syates-sys/aegis-mcp)
 
 [English](./README.md) | **简体中文**
 
