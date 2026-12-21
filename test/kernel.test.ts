@@ -211,7 +211,7 @@ test("MCP stdio server responds to initialize, tools/list, and firewall_evaluate
 
 test("Rust native kernel binary executes directly via bridge", () => {
   const bin = resolveKernelBinary();
-  assert.ok(bin && bin.endsWith("aegis-kernel"), `Expected compiled Rust binary, got: ${String(bin)}`);
+  assert.ok(bin && path.basename(bin).startsWith("aegis-kernel"), `Expected compiled Rust binary, got: ${String(bin)}`);
 
   const prodDeny = evaluateWithKernel({ env: "prod", protocol: "sql", statement: "DELETE FROM users WHERE id = 1" }, DEFAULT_POLICY);
   assert.equal(prodDeny.decision, "DENY");
