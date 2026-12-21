@@ -5,6 +5,8 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20.0.0-blue)](./package.json)
 [![License](https://img.shields.io/badge/license-Apache--2.0-lightgrey)](./LICENSE)
 
+**English** | [简体中文](./README.zh-CN.md)
+
 **Deterministic Zero-Trust Runtime Firewall & Policy Kernel for Autonomous AI Agents.**
 
 **AegisMCP** wraps any Model Context Protocol (MCP) database or cache server at the wire level—enforcing fail-closed guardrails over **SQL (MySQL / PostgreSQL)**, **MongoDB**, and **Redis** before tool calls ever reach infrastructure, and scrubbing secrets/PII before query payloads re-enter the LLM context window.
